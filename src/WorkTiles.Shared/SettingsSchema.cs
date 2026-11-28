@@ -33,7 +33,7 @@ public static class SettingsSchema
     public static readonly IReadOnlyList<SettingPage> Pages =
     [
         new("Layout", null, "布局", "调整布局模式、无限作业板与网格。", "layout", "Layout",
-            "点击自动排列时按文字、图片和笔迹收紧磁贴；自动对齐会尽量统一相近尺寸并对齐行列。看板与图片导出共用这些设置，优先从左上角排列。"),
+            "点击自动排列时按文字、图片和笔迹收紧磁贴；自动对齐会尽量统一相近尺寸并对齐行列。一行从左往右排满后，先补上较矮磁贴留下的空隙，再换到下一行，把空闲区域留在右下。看板与图片导出共用这些设置，优先从左上角排列。"),
         new("AppearanceTile", "外观", "磁贴", "调整磁贴标题和背景样式。", "board", "Tile",
             "默认正文样式用于新建和尚未单独设置格式的正文；已有的局部字体、粗体、斜体、颜色与高光不会被覆盖。开启纯文本粘贴后，Ctrl+V 和右键粘贴都会移除来源格式。"),
         new("AppearanceBackground", "外观", "背景板", "设置跨区、时钟与作业板背景。", "image", "Background",

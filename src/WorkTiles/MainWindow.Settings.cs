@@ -126,7 +126,7 @@ public sealed partial class MainWindow
         UpdateAutoLayoutGapStep();
         layout.Children.Add(Toggle("自动对齐", _settings.AutoLayoutAlign, value => _settings.AutoLayoutAlign = value, read: () => _settings.AutoLayoutAlign));
         layout.Children.Add(Toggle("自动调整磁贴大小", _settings.AutoLayoutResize, value => _settings.AutoLayoutResize = value, read: () => _settings.AutoLayoutResize));
-        layout.Children.Add(Note("点击自动排列时按文字、图片和笔迹收紧磁贴；自动对齐会尽量统一相近尺寸并对齐行列。看板与图片导出共用这些设置，优先从左上角排列。"));
+        layout.Children.Add(Note("点击自动排列时按文字、图片和笔迹收紧磁贴；自动对齐会尽量统一相近尺寸并对齐行列。一行从左往右排满后，先补上较矮磁贴留下的空隙，再换到下一行，把空闲区域留在右下。看板与图片导出共用这些设置，优先从左上角排列。"));
         _refreshSettingAvailability.Add(UpdateAutoLayoutGapStep);
         RegisterSettingsPage("Layout", LayoutSettingsPanel, layout, "布局", "调整布局模式、无限作业板与网格。");
 

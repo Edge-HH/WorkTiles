@@ -142,6 +142,41 @@ try
     Check(packed.All(p => p.X % 48 == 0 && p.Y % 48 == 0), "网格自动排列必须对齐位置");
     Check(packed.All(p => p.Width == 432 && p.Height == 336), "自动排列必须保留传入尺寸");
     Check(packed[1].X == packed[0].X + packed[0].Width && packed[2].Y == packed[0].Height, "网格排列不应留下无意义间隔");
+    // 一行还有横向空间时必须继续往右排，不能掉进左边较矮磁贴的空隙里竖着叠。
+    var rowFirst = BoardLayout.Arrange([(300, 200), (300, 100), (300, 200)], 1000, 800, 0, true);
+    Check(rowFirst.All(p => p.Y == 0) && rowFirst[1].X == 300 && rowFirst[2].X == 600, "自动排列应先把一行从左往右排满");
+    // 图一是整行被最高磁贴顶下去；图二应先补左边空隙，占用高度停在本行最高磁贴，右下留出整块空地。
+    var nested = BoardLayout.Arrange(
+        [(440, 370), (440, 220), (440, 520), (440, 296), (440, 147), (440, 147), (440, 147)], 1800, 1600, 0, true);
+    Check(nested[0].Y == 0 && nested[1].X == 440 && nested[2].X == 880 && nested[3].X == 1320 && nested[3].Y == 0,
+        "第一行仍从左上角按原顺序排开");
+    Check(nested[4].X == 0 && nested[4].Y == 370, "行满后应先补最左边的空隙，而不是另起一行");
+    Check(nested[5].X == 440 && nested[5].Y == 220, "左边补满后才用右边更高的空隙");
+    Check(nested[6].X == 440 && nested[6].Y == 367, "同一列空隙从上往下叠，不把磁贴甩到最右侧");
+    Check(nested.Max(p => p.Y + p.Height) <= 520.01, "空隙能装下时不应把占用高度顶过本行最高磁贴");
+    Check(!nested.SelectMany((p, i) => nested.Skip(i + 1).Select(q =>
+        p.X < q.X + q.Width - .001 && p.X + p.Width > q.X + .001 &&
+        p.Y < q.Y + q.Height - .001 && p.Y + p.Height > q.Y + .001)).Any(v => v), "补空隙后不得重叠");
+    var gappedNest = BoardLayout.Arrange(
+        [(440, 370), (440, 220), (440, 520), (440, 296), (440, 147)], 1900, 1200, 20, true);
+    // 第一列空隙只剩 130，装不下 147；第二列从 240 开始，高度够，并且间隔还在。
+    Check(gappedNest[4].X == 460 && gappedNest[4].Y == 240, "补空隙时也要留出磁贴间隔");
+    var gappedLeft = BoardLayout.Arrange([(440, 300), (440, 200), (440, 500), (200, 80)], 1400, 800, 20, true);
+    Check(gappedLeft[3].X == 0 && gappedLeft[3].Y == 320, "最左空隙够高时从那里补，并留出间隔");
+    // 宽磁贴不能横跨到当前行还没排到的右侧，否则后面的窄磁贴会压上去。
+    var spill = BoardLayout.Arrange([(300, 500), (200, 100), (350, 80), (150, 120)], 700, 900, 0, true);
+    Check(spill[2].X == 0 && spill[2].Y == 500 && spill[3].X == 350 && spill[3].Y == 500,
+        "补空隙不能侵占当前行尚未排到的右侧");
+    var wrapped = BoardLayout.Arrange([(400, 300), (400, 100), (400, 250)], 900, 800, 0, true);
+    Check(wrapped[0].Y == 0 && wrapped[1].Y == 0 && wrapped[2].X == 0 && wrapped[2].Y == 300,
+        "空隙装不下时才换到下一行");
+    var backfill = BoardLayout.Arrange([(300, 200), (200, 100), (400, 150), (150, 80)], 500, 800, 0, true);
+    Check(backfill[2].X == 0 && backfill[2].Y == 200 && backfill[3].X == 300 && backfill[3].Y == 100,
+        "新行放不下时回头补上一行的空隙，避免再把占用高度往下推");
+    Check(backfill.Max(p => p.Y + p.Height) <= 350.01, "回头补空隙后占用高度不应继续增加");
+    var griddedNest = BoardLayout.Arrange([(432, 336), (432, 192), (432, 480), (432, 144)], 1400, 1200, 0, true, 48);
+    Check(griddedNest[3].X == 0 && griddedNest[3].Y == 336 && griddedNest.All(p => p.X % 24 == 0 && p.Y % 24 == 0),
+        "网格开启时补空隙的位置仍落在半格线上");
     for (int count = 1; count <= 12; count++)
     {
         var sizes = Enumerable.Range(0, count).Select(i => (400d + i * 8, 180d + i * 6)).ToList();

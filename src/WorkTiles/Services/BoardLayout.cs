@@ -6,7 +6,11 @@ public readonly record struct SnapResult(double X, double Y, double? GuideX, dou
 /// <summary>看板与导出共用的逻辑坐标对齐；不依赖 UI，避免预览缩放影响吸附。</summary>
 public static class BoardLayout
 {
-    /// <summary>不缩小内容的左上角装箱。对齐优先采用整行；无法容纳时再填补边缘空隙。</summary>
+    /// <summary>
+    /// 不缩小内容的左上角装箱。对齐时先从左往右排满一行；这一行水平放不下时，
+    /// 先把已有空隙从左往右、再从上往下补满，避免整行被最高磁贴顶下去，放不下才换行。
+    /// 这样空闲区域尽量留在右下。整行策略仍放不下时，再按面积从大到小填补空隙。
+    /// </summary>
     public static List<LayoutRect> Arrange(IReadOnlyList<(double Width, double Height)> tiles,
         double width, double height, double gap = 0, bool align = true, double grid = 0)
     {
@@ -22,16 +26,62 @@ public static class BoardLayout
         }
         if (tiles.Any(t => !double.IsFinite(t.Width) || !double.IsFinite(t.Height) || t.Width <= 0 || t.Height <= 0))
             throw new InvalidOperationException("磁贴尺寸无效。");
+        bool Overlaps(double px, double py, double tw, double th, LayoutRect other) =>
+            px < other.X + other.Width + gap - .001 && px + tw + gap > other.X + .001 &&
+            py < other.Y + other.Height + gap - .001 && py + th + gap > other.Y + .001;
         if (align)
         {
             List<LayoutRect> rows = [];
             double x = 0, y = 0, rowHeight = 0;
+            // 只占用已经用掉的高度。横向优先于纵向，右下角才留得住整块空地。
+            bool TryPlaceInGaps(double tw, double th)
+            {
+                if (rows.Count == 0 || rowHeight <= 0 || th > height + .001) return false;
+                double contentBottom = rows.Max(p => p.Y + p.Height);
+                double limit = Math.Max(contentBottom, Round(y + rowHeight + gap) - gap);
+                if (th > limit + .001) return false;
+                double[] candidateX = rows.Select(p => p.X)
+                    .Concat(rows.Select(p => Round(p.X + p.Width + gap)))
+                    .Append(0)
+                    .Where(v => v >= -.001 && v + tw <= width + .001)
+                    .Distinct()
+                    .Order()
+                    .ToArray();
+                double[] candidateY = rows.Select(p => p.Y)
+                    .Concat(rows.Select(p => Round(p.Y + p.Height + gap)))
+                    .Append(0)
+                    .Where(v => v >= -.001 && v + th <= limit + .001 && v + th <= height + .001)
+                    .Distinct()
+                    .Order()
+                    .ToArray();
+                // 外层从左往右，内层从上往下：左边的空隙先于右边更高的空隙。
+                // 当前行光标右侧还要继续横排，空隙不能伸进去，否则下一块会压在补上去的磁贴上。
+                bool BlocksOpenRow(double px, double py, double tw2, double th2) =>
+                    px + tw2 > x + .001 && px < width + .001 &&
+                    py + th2 > y + .001 && py < y + rowHeight - .001;
+                foreach (double px in candidateX)
+                foreach (double py in candidateY)
+                {
+                    if (BlocksOpenRow(px, py, tw, th) || rows.Any(p => Overlaps(px, py, tw, th, p))) continue;
+                    rows.Add(new(px, py, tw, th));
+                    return true;
+                }
+                return false;
+            }
             foreach (var tile in tiles)
             {
-                if (x > 0 && x + tile.Width > width) { x = 0; y = Round(y + rowHeight + gap); rowHeight = 0; }
-                if (tile.Width > width || y + tile.Height > height) break;
+                if (x > 0 && (x + tile.Width > width + .001 || rows.Any(p => Overlaps(x, y, tile.Width, tile.Height, p))))
+                {
+                    if (TryPlaceInGaps(tile.Width, tile.Height)) continue;
+                    x = 0;
+                    y = Round(y + rowHeight + gap);
+                    rowHeight = 0;
+                }
+                if (tile.Width > width + .001 || y + tile.Height > height + .001) break;
+                if (rows.Any(p => Overlaps(x, y, tile.Width, tile.Height, p))) break;
                 rows.Add(new(x, y, tile.Width, tile.Height));
-                x = Round(x + tile.Width + gap); rowHeight = Math.Max(rowHeight, tile.Height);
+                x = Round(x + tile.Width + gap);
+                rowHeight = Math.Max(rowHeight, tile.Height);
             }
             if (rows.Count == tiles.Count) return rows;
         }
@@ -50,8 +100,7 @@ public static class BoardLayout
                 {
                     LayoutRect candidate = new(x, y, tile.Width, tile.Height);
                     if (x + tile.Width > width + .001 || y + tile.Height > height + .001) continue;
-                    if (placed.Any(p => x < p.X + p.Width + gap - .001 && x + tile.Width + gap > p.X + .001 &&
-                        y < p.Y + p.Height + gap - .001 && y + tile.Height + gap > p.Y + .001)) continue;
+                    if (placed.Any(p => Overlaps(x, y, tile.Width, tile.Height, p))) continue;
                     found = candidate; break;
                 }
                 if (found is not null) break;
