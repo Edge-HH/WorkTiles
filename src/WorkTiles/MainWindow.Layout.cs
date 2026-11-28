@@ -2,6 +2,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
+using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using WorkTiles.Controls;
 using WorkTiles.Models;
@@ -51,6 +52,8 @@ public sealed partial class MainWindow
 
     private const double DockedClockFallbackAspectRatio = 1.8;
     private const double DockedComponentsFallbackAspectRatio = 6.5;
+    /// <summary>指针位移小于这个值按点按处理：轻触不应挪动组件，跨过阈值后一次补上累计位移。</summary>
+    private const double WidgetTapMovementThreshold = 8;
     private readonly Dictionary<string, Viewbox> _freeWidgets = [];
     private Thumb? _splitter;
     private bool _layingOut;
@@ -61,6 +64,8 @@ public sealed partial class MainWindow
     private Dictionary<string, RegionPlacement>? _widgetEditSnapshot;
     private HashSet<string>? _dockedCustomizationEditSnapshot;
     private bool _boardLayoutPending;
+    /// <summary>收起当前触控选中组件的操作：点向别处或交互层重建时调用，同一时间只保留一个选中外框。</summary>
+    private Action? _clearWidgetTouchSelection;
 
     /// <summary>分屏方向只由顶栏按钮决定，窗口尺寸不再参与判断；无法识别的旧值按左右分屏处理。</summary>
     private bool SplitIsVertical => string.Equals(_settings.SplitOrientation, "Vertical", StringComparison.Ordinal);
@@ -345,6 +350,8 @@ public sealed partial class MainWindow
     {
         if (FreeLayoutHandles is null || _splitDragging) return;
         FreeLayoutHandles.Children.Clear();
+        // 交互层重建后旧的选中状态已经失效。
+        _clearWidgetTouchSelection = null;
         ClearClockAxisGuides();
         bool split = _settings.LayoutMode == "Split";
         // 单区模式同样保留分隔滑条：仅时钟贴右侧、仅作业贴左侧，用户随时能拖回分屏。

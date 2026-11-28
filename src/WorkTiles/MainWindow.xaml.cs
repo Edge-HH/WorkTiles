@@ -5,6 +5,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Animation;
 using Microsoft.UI.Xaml.Shapes;
 using WorkTiles.Controls;
 using WorkTiles.Models;
@@ -37,6 +38,7 @@ public sealed partial class MainWindow : Window
     private readonly ReleaseUpdateService _updateService = new();
     private readonly AppDataStore _dataStore = new();
     private readonly DispatcherTimer _saveTimer = new() { Interval = TimeSpan.FromMilliseconds(600) };
+    private Storyboard? _arrangeTilesAnimation;
     private readonly DispatcherTimer _autoBackupTimer = new() { Interval = TimeSpan.FromMinutes(30) };
     private readonly AutofillService _autofill;
     private readonly AutofillPopup _autofillPopup = new();
@@ -538,6 +540,9 @@ public sealed partial class MainWindow : Window
 
     private void BuildTiles()
     {
+        // 重建磁贴会丢弃动画目标，先停掉上一轮自动排列的位移，避免 Storyboard 继续引用已移除的控件。
+        _arrangeTilesAnimation?.Stop();
+        _arrangeTilesAnimation = null;
         _previewScenes.Remove("Shared");
         _previewScenes.Remove("Board");
         AlignmentCanvas.Children.Clear();
@@ -635,6 +640,9 @@ public sealed partial class MainWindow : Window
     /// <summary>按给定作业板尺寸自动排列磁贴；空间不足时抛出异常，由调用方决定如何提示。原点用来把结果放到缩放后正在看的那一块。</summary>
     private void ArrangeTiles(double width, double height, double originX = 0, double originY = 0)
     {
+        // 先留一份旧坐标，排好后从这些视觉位置缓出到新槽位。
+        Dictionary<SubjectBoard, Point> previousPositions = ViewModel.Subjects
+            .ToDictionary(subject => subject, subject => new Point(subject.X, subject.Y));
         bool aligned = _settings.AutoLayoutResize && _settings.AutoLayoutAlign;
         double grid = IsGridSnappingEnabled && _settings.AutoLayoutAlign ? GridSize : 0;
         double gap = _settings.AutoLayoutGap;
@@ -713,8 +721,72 @@ public sealed partial class MainWindow : Window
             catch (InvalidOperationException) { break; } // 复测后的真实高度可能排不进同一块画布，保留上一次能完整排下的结果。
             Apply(placements);
         }
-        BuildTiles();
+        // 不重建磁贴：直接复用现有控件，套用目标坐标后立刻开始位移动画。
+        // BuildTiles 会重新创建所有富文本控件，是点击后卡顿的主要来源。
+        foreach (SubjectBoard subject in ViewModel.Subjects)
+        {
+            if (FindTile(subject) is not { } tile) continue;
+            Canvas.SetLeft(tile, subject.X);
+            Canvas.SetTop(tile, subject.Y);
+        }
+        AlignmentCanvas.Children.Clear();
+        AnimateTilesToArrangedLayout(previousPositions);
         ScheduleSave();
+        // 画板边界与桌面磁贴同步放在下一轮低优先级任务里，先让动画提交出第一帧。
+        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+        {
+            UpdateBoardBounds();
+            UpdateSubjectCount();
+            SyncDesktopTiles();
+        });
+    }
+
+    /// <summary>
+    /// 自动排列的视觉过渡：磁贴布局已经落在目标槽位，这里只给渲染层加旧位置到零的位移，
+    /// 用三次缓出曲线让起步快、收尾慢。模型坐标和保存数据不受动画影响。
+    /// </summary>
+    private void AnimateTilesToArrangedLayout(IReadOnlyDictionary<SubjectBoard, Point> previousPositions)
+    {
+        _arrangeTilesAnimation?.Stop();
+        _arrangeTilesAnimation = null;
+        Storyboard storyboard = new();
+        List<(SubjectTileControl Tile, TranslateTransform Transform)> animated = [];
+        foreach (SubjectBoard subject in ViewModel.Subjects)
+        {
+            if (!previousPositions.TryGetValue(subject, out Point previous) || FindTile(subject) is not { } tile) continue;
+            double offsetX = previous.X - subject.X, offsetY = previous.Y - subject.Y;
+            if (Math.Abs(offsetX) < .5 && Math.Abs(offsetY) < .5) continue;
+
+            TranslateTransform transform = new() { X = offsetX, Y = offsetY };
+            tile.RenderTransform = transform;
+            animated.Add((tile, transform));
+            void AddAnimation(string property, double from, double to)
+            {
+                DoubleAnimation animation = new()
+                {
+                    From = from,
+                    To = to,
+                    Duration = TimeSpan.FromMilliseconds(460),
+                    EnableDependentAnimation = true,
+                    EasingFunction = new PowerEase { Power = 3, EasingMode = EasingMode.EaseOut }
+                };
+                Storyboard.SetTarget(animation, transform);
+                Storyboard.SetTargetProperty(animation, property);
+                storyboard.Children.Add(animation);
+            }
+            AddAnimation("X", offsetX, 0);
+            AddAnimation("Y", offsetY, 0);
+        }
+        if (storyboard.Children.Count == 0) return;
+
+        _arrangeTilesAnimation = storyboard;
+        storyboard.Completed += (_, _) =>
+        {
+            foreach ((SubjectTileControl tile, TranslateTransform transform) in animated)
+                if (ReferenceEquals(tile.RenderTransform, transform)) tile.RenderTransform = null;
+            if (ReferenceEquals(_arrangeTilesAnimation, storyboard)) _arrangeTilesAnimation = null;
+        };
+        storyboard.Begin();
     }
 
     private async void DeleteSubject(SubjectBoard subject)
