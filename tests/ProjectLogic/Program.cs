@@ -177,6 +177,15 @@ try
     var griddedNest = BoardLayout.Arrange([(432, 336), (432, 192), (432, 480), (432, 144)], 1400, 1200, 0, true, 48);
     Check(griddedNest[3].X == 0 && griddedNest[3].Y == 336 && griddedNest.All(p => p.X % 24 == 0 && p.Y % 24 == 0),
         "网格开启时补空隙的位置仍落在半格线上");
+    var screenshotCase = BoardLayout.Arrange(
+        [(344, 344), (344, 228), (344, 400), (344, 228), (344, 114)], 1032, 800, 0, true);
+    Check(screenshotCase[0] == new LayoutRect(0, 0, 344, 344) &&
+        screenshotCase[1] == new LayoutRect(344, 0, 344, 228) &&
+        screenshotCase[2] == new LayoutRect(688, 0, 344, 400),
+        "screenshot first row order or size is wrong");
+    Check(screenshotCase[3] == new LayoutRect(0, 344, 344, 228) &&
+        screenshotCase[4] == new LayoutRect(344, 228, 344, 114),
+        "screenshot layout should backfill the short tile before wrapping");
     for (int count = 1; count <= 12; count++)
     {
         var sizes = Enumerable.Range(0, count).Select(i => (400d + i * 8, 180d + i * 6)).ToList();

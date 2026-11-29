@@ -1344,6 +1344,27 @@ internal static class DesktopWindowNative
         }
     }
 
+    /// <summary>将桌面组件组放到指定窗口之后，同时保持命令栏位于所有磁贴之上。</summary>
+    public static void StackDesktopGroupBelowWindow(
+        nint belowWindow,
+        IReadOnlyList<nint> commands,
+        IReadOnlyList<nint> tiles)
+    {
+        if (belowWindow == 0) return;
+
+        // 先插入磁贴，再插入命令栏。每次都以主窗口为锚点，后插入的窗口会位于前一个窗口之上。
+        foreach (nint tile in tiles)
+        {
+            if (tile == 0) continue;
+            SetWindowPos(tile, belowWindow, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate | SwpNoRedraw);
+        }
+        foreach (nint command in commands)
+        {
+            if (command == 0) continue;
+            SetWindowPos(command, belowWindow, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate | SwpNoRedraw);
+        }
+    }
+
     /// <summary>
     /// 只把一块桌面窗口放到命令栏正下方。相比重排整组窗口，单次 SetWindowPos 不会让透明磁贴窗口反复重建表面。
     /// 插入锚点取命令栏最底下的一扇窗，保证所有命令栏分段仍在磁贴之上。

@@ -812,7 +812,18 @@ public sealed partial class MainWindow
         _desktopInsertLine ??= new DesktopInsertionLineWindow();
         _desktopInsertLine.ShowGuide(left, top, width, height, vertical);
         if (!wasShowing && _desktopCommands is not null)
-            DesktopWindowNative.StackWindowBelowCommands(_desktopInsertLine.Handle, _desktopCommands.Handles);
+        {
+            if (AppCoversDesktop())
+            {
+                DesktopWidgetHost.HoldAnchoredOwners();
+                DesktopWindowNative.StackDesktopGroupBelowWindow(
+                    WindowHandle,
+                    _desktopCommands.Handles,
+                    [_desktopInsertLine.Handle]);
+            }
+            else
+                DesktopWindowNative.StackWindowBelowCommands(_desktopInsertLine.Handle, _desktopCommands.Handles);
+        }
     }
 
     private void HideDesktopInsertionLine() => _desktopInsertLine?.HideGuide();
@@ -902,11 +913,24 @@ public sealed partial class MainWindow
     private void EnsureDesktopCommandLayer()
     {
         if (_desktopClosed || _desktopCommands is null || _desktopWindows.Count == 0) return;
-        HashSet<nint> tiles = [];
-        foreach (DesktopTileWindow window in _desktopWindows.Values)
-            if (window.Handle != 0) tiles.Add(window.Handle);
+        List<nint> regularTiles = [];
+        List<nint> raisedTiles = [];
+        foreach (SubjectBoard subject in _desktopSubjects)
+            if (_desktopWindows.TryGetValue(subject, out DesktopTileWindow? window) && window.Handle != 0)
+            {
+                if (window.RaisedAboveSiblingTiles) raisedTiles.Add(window.Handle);
+                else regularTiles.Add(window.Handle);
+            }
+        List<nint> tileOrder = [.. regularTiles, .. raisedTiles];
         if (_desktopInsertLine is { IsShowing: true, Handle: var line } && line != 0)
-            tiles.Add(line);
+            tileOrder.Add(line);
+        HashSet<nint> tiles = tileOrder.ToHashSet();
+        if (AppCoversDesktop())
+        {
+            DesktopWidgetHost.HoldAnchoredOwners();
+            DesktopWindowNative.StackDesktopGroupBelowWindow(WindowHandle, _desktopCommands.Handles, tileOrder);
+            return;
+        }
         DesktopWindowNative.EnsureCommandsAboveTiles(_desktopCommands.Handles, tiles);
     }
 
@@ -921,23 +945,51 @@ public sealed partial class MainWindow
         if (!_desktopWindows.TryGetValue(subject, out DesktopTileWindow? front)) return;
         front.RaisedAboveSiblingTiles = true;
         if (_desktopCommands is not null)
-            DesktopWindowNative.StackWindowBelowCommands(front.Handle, _desktopCommands.Handles);
+        {
+            if (AppCoversDesktop())
+            {
+                DesktopWidgetHost.HoldAnchoredOwners();
+                List<nint> tiles = [];
+                foreach (SubjectBoard item in _desktopSubjects)
+                {
+                    if (ReferenceEquals(item, subject)) continue;
+                    if (_desktopWindows.TryGetValue(item, out DesktopTileWindow? window) && window.Handle != 0)
+                        tiles.Add(window.Handle);
+                }
+                tiles.Add(front.Handle);
+                if (_desktopInsertLine is { IsShowing: true, Handle: var line } && line != 0)
+                    tiles.Add(line);
+                DesktopWindowNative.StackDesktopGroupBelowWindow(WindowHandle, _desktopCommands.Handles, tiles);
+            }
+            else
+                DesktopWindowNative.StackWindowBelowCommands(front.Handle, _desktopCommands.Handles);
+        }
     }
 
     private void StackDesktopCommand()
     {
         if (_desktopCommands is null) return;
-        List<nint> tiles = [];
+        List<nint> regularTiles = [];
+        List<nint> raisedTiles = [];
         // 按用户当前排列顺序堆叠，禁止使用窗口字典的创建顺序，否则进入编辑会看起来像又被重排了一次。
         foreach (SubjectBoard subject in _desktopSubjects)
             if (_desktopWindows.TryGetValue(subject, out DesktopTileWindow? window) && window.Handle != 0)
-                tiles.Add(window.Handle);
+            {
+                if (window.RaisedAboveSiblingTiles) raisedTiles.Add(window.Handle);
+                else regularTiles.Add(window.Handle);
+            }
+        List<nint> tiles = [.. regularTiles, .. raisedTiles];
         if (_desktopInsertLine is { IsShowing: true, Handle: var line } && line != 0)
             tiles.Add(line);
         // 主窗口还在时先挂回桌面再沉底，避免编辑态的无主窗口被这次重排抬到主界面前面。
         // 已经最小化或为显示桌面收起时不挂回去，否则壁纸会盖住正在桌面上编辑的磁贴。
         bool cover = AppCoversDesktop();
-        if (cover) DesktopWidgetHost.HoldAnchoredOwners();
+        if (cover)
+        {
+            DesktopWidgetHost.HoldAnchoredOwners();
+            DesktopWindowNative.StackDesktopGroupBelowWindow(WindowHandle, _desktopCommands.Handles, tiles);
+            return;
+        }
         DesktopWindowNative.StackCommandAboveTiles(_desktopCommands.Handles, tiles, DesktopEditActive);
         if (!cover && DesktopEditActive)
             DesktopWidgetHost.RaiseVisibleHostsAboveDesktop();

@@ -8,7 +8,8 @@ public static class BoardLayout
 {
     /// <summary>
     /// 不缩小内容的左上角装箱。对齐时先从左往右排满一行；这一行水平放不下时，
-    /// 先把已有空隙从左往右、再从上往下补满，避免整行被最高磁贴顶下去，放不下才换行。
+    /// 先把已有空隙从左往右、再从上往下补满，优先保持当前占用高度；没有合适空隙时，
+    /// 才允许填入较矮磁贴下方的纵向空位，放不下才换行。
     /// 这样空闲区域尽量留在右下。整行策略仍放不下时，再按面积从大到小填补空隙。
     /// </summary>
     public static List<LayoutRect> Arrange(IReadOnlyList<(double Width, double Height)> tiles,
@@ -33,13 +34,12 @@ public static class BoardLayout
         {
             List<LayoutRect> rows = [];
             double x = 0, y = 0, rowHeight = 0;
-            // 只占用已经用掉的高度。横向优先于纵向，右下角才留得住整块空地。
+            // 横向优先于纵向；补空隙时先保持当前占用高度，必要时再向下延伸。
             bool TryPlaceInGaps(double tw, double th)
             {
                 if (rows.Count == 0 || rowHeight <= 0 || th > height + .001) return false;
                 double contentBottom = rows.Max(p => p.Y + p.Height);
                 double limit = Math.Max(contentBottom, Round(y + rowHeight + gap) - gap);
-                if (th > limit + .001) return false;
                 double[] candidateX = rows.Select(p => p.X)
                     .Concat(rows.Select(p => Round(p.X + p.Width + gap)))
                     .Append(0)
@@ -50,7 +50,7 @@ public static class BoardLayout
                 double[] candidateY = rows.Select(p => p.Y)
                     .Concat(rows.Select(p => Round(p.Y + p.Height + gap)))
                     .Append(0)
-                    .Where(v => v >= -.001 && v + th <= limit + .001 && v + th <= height + .001)
+                    .Where(v => v >= -.001 && v + th <= height + .001)
                     .Distinct()
                     .Order()
                     .ToArray();
@@ -59,14 +59,25 @@ public static class BoardLayout
                 bool BlocksOpenRow(double px, double py, double tw2, double th2) =>
                     px + tw2 > x + .001 && px < width + .001 &&
                     py + th2 > y + .001 && py < y + rowHeight - .001;
-                foreach (double px in candidateX)
-                foreach (double py in candidateY)
+                bool TryPlace(bool allowBelowCurrentBottom)
                 {
-                    if (BlocksOpenRow(px, py, tw, th) || rows.Any(p => Overlaps(px, py, tw, th, p))) continue;
-                    rows.Add(new(px, py, tw, th));
-                    return true;
+                    foreach (double px in candidateX)
+                    foreach (double py in candidateY)
+                    {
+                        if (!allowBelowCurrentBottom && py + th > limit + .001) continue;
+                        if (BlocksOpenRow(px, py, tw, th) || rows.Any(p => Overlaps(px, py, tw, th, p))) continue;
+                        rows.Add(new(px, py, tw, th));
+                        if (allowBelowCurrentBottom && py >= y + rowHeight - .001)
+                        {
+                            x = Round(px + tw + gap);
+                            y = py;
+                            rowHeight = th;
+                        }
+                        return true;
+                    }
+                    return false;
                 }
-                return false;
+                return TryPlace(false) || TryPlace(true);
             }
             foreach (var tile in tiles)
             {
