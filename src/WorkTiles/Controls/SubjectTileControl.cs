@@ -42,6 +42,9 @@ public sealed class SubjectTileControl : Grid
     /// <summary>桌面磁贴可改用独立外观。未设置时沿用构造时传入的主界面设置。</summary>
     public Func<DesktopTileLook>? LookSource { get; set; }
 
+    /// <summary>桌面磁贴不提供添加图片入口；主界面默认保留。</summary>
+    public bool ShowAttachmentAddButton { get; set; } = true;
+
     private DesktopTileLook CurrentLook(BoardSettingsState fallback) =>
         LookSource?.Invoke() ?? DesktopTileLook.Capture(fallback);
     private readonly AutofillService? _autofill;
@@ -65,6 +68,8 @@ public sealed class SubjectTileControl : Grid
     private InkToolSettings _inkSettings = new();
     private uint? _inkPointerId;
     public event Action<SubjectBoard>? InkActivated;
+    /// <summary>拖动标题或缩放手柄开始时触发；宿主可将这块磁贴提到同级最上层。</summary>
+    public event Action? RaiseToFrontRequested;
     private bool _isEditing;
     private bool _clampingSelection;
     private bool _keyboardNav;
@@ -168,6 +173,7 @@ public sealed class SubjectTileControl : Grid
         double dragX = 0, dragY = 0;
         _headerMoveThumb.DragStarted += (_, _) =>
         {
+            RaiseToFrontRequested?.Invoke();
             IsMoving = !_lockBoardGeometry;
             HideAutofill();
             dragX = _subject.X; dragY = _subject.Y;
@@ -407,7 +413,8 @@ public sealed class SubjectTileControl : Grid
         MinHeight = 0;
         Width = Math.Max(1, width);
         Height = Math.Max(1, height);
-        _nameEditor.MaxWidth = Math.Max(40, Width - 150);
+        _nameEditor.MaxWidth = Math.Max(1, Width - 150);
+        _nameEditor.MinWidth = Math.Min(120, _nameEditor.MaxWidth);
     }
 
     /// <summary>另一块界面改了同一科目时，把没有焦点的这份刷成模型里的内容。</summary>
@@ -601,6 +608,7 @@ public sealed class SubjectTileControl : Grid
         };
         thumb.DragStarted += (_, _) =>
         {
+            RaiseToFrontRequested?.Invoke();
             HideAutofill();
             _interactionChanged(true);
             if (_lockBoardGeometry) DesktopResizeStarted?.Invoke(ToDesktopEdge(edge));
@@ -866,7 +874,8 @@ public sealed class SubjectTileControl : Grid
         if (_isEditing)
         {
             StackPanel actions = new() { Orientation = Orientation.Horizontal };
-            actions.Children.Add(CreateIconButton(FluentGlyphs.ImageAdd, "添加图片", async (_, _) => await _addAttachment(homework)));
+            if (ShowAttachmentAddButton)
+                actions.Children.Add(CreateIconButton(FluentGlyphs.ImageAdd, "添加图片", async (_, _) => await _addAttachment(homework)));
             actions.Children.Add(CreateIconButton(FluentGlyphs.Delete, "删除这条作业", (_, _) => DeleteHomework(homework), true));
             Grid.SetColumn(actions, 2);
             row.Children.Add(actions);

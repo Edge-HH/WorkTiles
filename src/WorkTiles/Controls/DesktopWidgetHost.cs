@@ -187,7 +187,9 @@ internal sealed class DesktopWidgetHost : IDisposable
     private const uint WmEraseBkgnd = 0x0014;
     private const uint WmShowWindow = 0x0018;
     private const uint WmMouseActivate = 0x0021;
+    private const uint WmLButtonDown = 0x0201;
     private const uint WmWindowPosChanging = 0x0046;
+    private const uint WmWindowPosChanged = 0x0047;
     private const uint WmNcCalcSize = 0x0083;
     private const uint WmNcPaint = 0x0085;
     private const uint WmNcActivate = 0x0086;
@@ -221,6 +223,12 @@ internal sealed class DesktopWidgetHost : IDisposable
 
     /// <summary>主窗口仍可见地盖住桌面时为 true，这次不要把磁贴抬到它上面。</summary>
     internal static Func<bool>? AppCoversDesktop;
+
+    /// <summary>桌面磁贴收到鼠标点击时通知主窗口。</summary>
+    internal static Action<DesktopWidgetHost>? TileMouseDown;
+
+    /// <summary>桌面窗口的原生 Z 序变化后通知主窗口检查控制窗层级。</summary>
+    internal static Action? DesktopZOrderChanged;
     private static readonly EnumChildProc StripChildBorderDelegate = StripChildBorder;
 
     private nint _hwnd;
@@ -229,6 +237,7 @@ internal sealed class DesktopWidgetHost : IDisposable
     private int _y;
     private int _width = 1;
     private int _height = 1;
+    private bool _animatingBounds;
     private int _bridgeWidth = -1;
     private int _bridgeHeight = -1;
     private bool _visible;
@@ -245,6 +254,9 @@ internal sealed class DesktopWidgetHost : IDisposable
     private float _acrylicLuminosityOpacity;
 
     public bool IsAlwaysAboveTiles { get; set; }
+
+    /// <summary>桌面磁贴组内被拖拽的窗口；组重排时保持在其他磁贴之上。</summary>
+    public bool IsRaisedAboveSiblingTiles { get; set; }
 
     /// <summary>
     /// 为 false 时不挂到桌面壳上。编辑中弹出的插入线若挂到 Progman，桌面会被抬到所有磁贴前面。
@@ -365,7 +377,7 @@ internal sealed class DesktopWidgetHost : IDisposable
         uint flags = SwpNoZOrder | SwpNoActivate;
         if (!posChanged) flags |= SwpNoMove;
         if (!sizeChanged) flags |= SwpNoSize;
-        if (_visible) flags |= SwpShowWindow;
+        if (_visible && !_animatingBounds) flags |= SwpShowWindow;
 
         if (posChanged || sizeChanged)
             SetWindowPos(_hwnd, 0, x, y, width, height, flags);
@@ -378,9 +390,9 @@ internal sealed class DesktopWidgetHost : IDisposable
                 _bridgeWidth = width;
                 _bridgeHeight = height;
             }
-            ApplyRoundedRegion();
+            if (!_animatingBounds) ApplyRoundedRegion();
         }
-        else if (posChanged)
+        else if (posChanged && !_animatingBounds)
             ApplyDwmAttributes();
     }
 
@@ -398,6 +410,8 @@ internal sealed class DesktopWidgetHost : IDisposable
         _backdropSuppressed = suppressed;
         if (_hwnd != 0) ApplyBackdrop();
     }
+
+    public void SetBoundsAnimationActive(bool active) => _animatingBounds = active;
 
     public void Move(int x, int y)
     {
@@ -507,26 +521,39 @@ internal sealed class DesktopWidgetHost : IDisposable
         foreach (nint hwnd in commandHwnds)
             if (hwnd != 0) commands.Add(hwnd);
 
+        // 被拖拽的磁贴保持在磁贴组的最上层；命令栏仍统一压在整组磁贴之上。
+        List<nint> regularTiles = [];
+        List<nint> raisedTiles = [];
+        foreach (nint hwnd in tileHwnds)
+        {
+            if (hwnd == 0) continue;
+            if (IsTileRaisedAboveSiblings(hwnd)) raisedTiles.Add(hwnd);
+            else regularTiles.Add(hwnd);
+        }
+
         if (commands.Count > 0)
         {
             SetWindowPos(commands[0], HwndBottom, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate);
             for (int i = 1; i < commands.Count; i++)
                 SetWindowPos(commands[i], commands[i - 1], 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate);
+            // 同一个锚点连续插入时，后插入的磁贴更靠上，因此把置顶磁贴放到最后。
             nint anchor = commands[^1];
-            foreach (nint tile in tileHwnds)
-            {
-                if (tile != 0)
-                    SetWindowPos(tile, anchor, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate);
-            }
+            foreach (nint tile in regularTiles)
+                SetWindowPos(tile, anchor, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate);
+            foreach (nint tile in raisedTiles)
+                SetWindowPos(tile, anchor, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate);
             return;
         }
 
-        foreach (nint tile in tileHwnds)
-        {
-            if (tile != 0)
-                SetWindowPos(tile, HwndBottom, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate);
-        }
+        // 没有命令栏时，每次插入到 HWND_BOTTOM 会成为新的最底层，所以按从上到下的顺序插入。
+        foreach (nint tile in raisedTiles)
+            SetWindowPos(tile, HwndBottom, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate);
+        foreach (nint tile in regularTiles)
+            SetWindowPos(tile, HwndBottom, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate);
     }
+
+    private static bool IsTileRaisedAboveSiblings(nint hwnd) =>
+        _instances.TryGetValue(hwnd, out DesktopWidgetHost? host) && host.IsRaisedAboveSiblingTiles;
 
     private void UpdateDesktopAnchor()
     {
@@ -542,7 +569,7 @@ internal sealed class DesktopWidgetHost : IDisposable
 
     private void ApplyRoundedRegion()
     {
-        if (_hwnd == 0) return;
+        if (_hwnd == 0 || _animatingBounds) return;
         // 缩放/动画每拍都会请求同一个半径；区域和尺寸没变时不要再强制重绘并重写 DWM 属性。
         if (_regionRadius == _appliedRegionRadius && _width == _appliedRegionWidth && _height == _appliedRegionHeight) return;
         _appliedRegionRadius = _regionRadius;
@@ -715,26 +742,36 @@ internal sealed class DesktopWidgetHost : IDisposable
 
     internal static void RaiseVisibleHostsAboveDesktop()
     {
-        foreach (DesktopWidgetHost item in _activeHosts)
+        bool PinsToTop(DesktopWidgetHost item) => item._interactive || !item.AnchorToDesktop;
+        void Ensure(DesktopWidgetHost item)
         {
-            if (!item._visible || item.IsAlwaysAboveTiles) continue;
             item.UpdateDesktopAnchor();
             item.EnsureVisibleAboveDesktop();
         }
+
+        // HWND_BOTTOM 是后调用者更靠下，所以先放控制窗、再放磁贴，避免磁贴压住控制窗。
         foreach (DesktopWidgetHost item in _activeHosts)
-        {
-            if (!item._visible || !item.IsAlwaysAboveTiles) continue;
-            item.UpdateDesktopAnchor();
-            item.EnsureVisibleAboveDesktop();
-        }
+            if (item._visible && item.IsAlwaysAboveTiles && !PinsToTop(item)) Ensure(item);
+        foreach (DesktopWidgetHost item in _activeHosts)
+            if (item._visible && !item.IsAlwaysAboveTiles && item.IsRaisedAboveSiblingTiles && !PinsToTop(item)) Ensure(item);
+        foreach (DesktopWidgetHost item in _activeHosts)
+            if (item._visible && !item.IsAlwaysAboveTiles && !item.IsRaisedAboveSiblingTiles && !PinsToTop(item)) Ensure(item);
+
+        // HWND_TOP 是后调用者更靠上，所以在磁贴之后再抬起控制窗。
+        foreach (DesktopWidgetHost item in _activeHosts)
+            if (item._visible && !item.IsAlwaysAboveTiles && !item.IsRaisedAboveSiblingTiles && PinsToTop(item)) Ensure(item);
+        foreach (DesktopWidgetHost item in _activeHosts)
+            if (item._visible && !item.IsAlwaysAboveTiles && item.IsRaisedAboveSiblingTiles && PinsToTop(item)) Ensure(item);
+        foreach (DesktopWidgetHost item in _activeHosts)
+            if (item._visible && item.IsAlwaysAboveTiles && PinsToTop(item)) Ensure(item);
     }
 
     private void EnsureVisibleAboveDesktop()
     {
         if (_disposed || !_visible || _hwnd == 0) return;
         if (IsIconic(_hwnd)) ShowWindow(_hwnd, SwShowNoActivate);
-        // 交互态才抬到普通窗口之上；非交互态保持桌面语义，普通窗口仍可盖住磁贴。
-        SetWindowPos(_hwnd, _interactive || !AnchorToDesktop ? HwndTop : HwndBottom, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate | SwpShowWindow);
+        // 控制窗始终压在同组磁贴之上；普通磁贴在非交互态仍留在桌面层，普通窗口可以盖住它们。
+        SetWindowPos(_hwnd, IsAlwaysAboveTiles || _interactive || !AnchorToDesktop ? HwndTop : HwndBottom, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate | SwpShowWindow);
         ApplyDwmAttributes();
     }
 
@@ -777,7 +814,12 @@ internal sealed class DesktopWidgetHost : IDisposable
                 case WmNcCalcSize:
                     if (wParam != 0) return 0;
                     break;
+                case WmLButtonDown:
+                    // 某些 XAML 岛点击只稳定到达这里；和 WM_MOUSEACTIVATE 一起兜底。
+                    if (!host.IsAlwaysAboveTiles) TileMouseDown?.Invoke(host);
+                    break;
                 case WmMouseActivate:
+                    if (!host.IsAlwaysAboveTiles) TileMouseDown?.Invoke(host);
                     if (!host._interactive) return MaNoActivate;
                     // 主界面重排时会暂时挂回桌面。这里再卸，点击才不会把 Progman 抬到参照窗口前面。
                     host.ReleaseOwnerForInput();
@@ -807,7 +849,7 @@ internal sealed class DesktopWidgetHost : IDisposable
                             host._bridgeHeight = h;
                         }
                     }
-                    host.ApplyDwmAttributes();
+                    if (!host._animatingBounds) host.ApplyDwmAttributes();
                     return 0;
                 }
                 case WmSetFocus:
@@ -825,6 +867,11 @@ internal sealed class DesktopWidgetHost : IDisposable
                             Marshal.StructureToPtr(wp, lParam, false);
                         }
                     }
+                    break;
+                case WmWindowPosChanged:
+                    if (host._visible && host.AnchorToDesktop &&
+                        (Marshal.PtrToStructure<WindowPos>(lParam).flags & SwpNoZOrder) == 0)
+                        DesktopZOrderChanged?.Invoke();
                     break;
                 case WmDestroy:
                     _instances.Remove(hwnd);

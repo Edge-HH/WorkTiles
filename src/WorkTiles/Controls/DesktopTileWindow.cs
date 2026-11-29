@@ -56,6 +56,13 @@ internal class DesktopSurfaceWindow
         set => _host.IsAlwaysAboveTiles = value;
     }
 
+    /// <summary>同组桌面磁贴中保持置顶；拖动过的磁贴松手后仍留在最上层。</summary>
+    public bool RaisedAboveSiblingTiles
+    {
+        get => _host.IsRaisedAboveSiblingTiles;
+        set => _host.IsRaisedAboveSiblingTiles = value;
+    }
+
     public nint Handle => _host.Handle;
 
     public event Action? ContentReady;
@@ -128,6 +135,8 @@ internal class DesktopSurfaceWindow
             _host.MoveAndResize(next.X, next.Y, next.Width, next.Height);
         }
     }
+
+    public void SetBoundsAnimationActive(bool active) => _host.SetBoundsAnimationActive(active);
 
     public void SetInteractive(bool interactive)
     {
@@ -249,7 +258,7 @@ internal class DesktopSurfaceWindow
 
     public void EndResize() => _holding = false;
 
-    public void CloseSurface()
+    public virtual void CloseSurface()
     {
         if (_closed) return;
         _closed = true;
@@ -263,31 +272,48 @@ internal class DesktopSurfaceWindow
 /// </summary>
 internal sealed class DesktopTileWindow : DesktopSurfaceWindow
 {
-    private readonly Viewbox _zoomBox = new()
+    private readonly Grid _zoomBox = new()
     {
-        Stretch = Stretch.Fill,
-        HorizontalAlignment = HorizontalAlignment.Stretch,
-        VerticalAlignment = VerticalAlignment.Stretch
+        HorizontalAlignment = HorizontalAlignment.Left,
+        VerticalAlignment = VerticalAlignment.Top,
+        RenderTransformOrigin = new Point(0, 0)
     };
+    private readonly ScaleTransform _zoomTransform = new();
     private AutofillPopup? _popup;
     private SubjectTileControl? _tile;
     private bool _editing;
-    private Popup? _confirmPopup;
+    private DesktopConfirmWindow? _confirmWindow;
 
     public DesktopTileWindow()
     {
-        Root.Children.Add(_zoomBox);
+        _zoomBox.RenderTransform = _zoomTransform;
+        // Canvas gives the tile its full logical layout before RenderTransform scales it into the island.
+        // A Grid directly under Root would clip it to the smaller island before applying the transform.
+        Root.Children.Add(new Canvas { Children = { _zoomBox } });
     }
 
     public SubjectTileControl? Tile => _tile;
 
+#if WORKTILES_UI_TESTS
+    internal Grid VerificationRoot => Root;
+    internal DesktopConfirmWindow? VerificationConfirmation => _confirmWindow;
+#endif
+
     public event Action? HostDoubleClick;
+
+    public void SetZoom(double zoom)
+    {
+        double scale = Math.Clamp(double.IsFinite(zoom) ? zoom : 1, 0.5, 2);
+        _zoomTransform.ScaleX = scale;
+        _zoomTransform.ScaleY = scale;
+    }
 
     public void Attach(SubjectTileControl tile, AutofillPopup popup)
     {
         _tile = tile;
         _popup = popup;
-        _zoomBox.Child = tile;
+        tile.ShowAttachmentAddButton = false;
+        _zoomBox.Children.Add(tile);
         tile.DesktopDoubleTapped += () => HostDoubleClick?.Invoke();
         popup.AttachTo(Root);
         Root.AddHandler(UIElement.PreviewKeyDownEvent, new KeyEventHandler((_, args) => _popup.HandleKey(args)), true);
@@ -332,17 +358,26 @@ internal sealed class DesktopTileWindow : DesktopSurfaceWindow
     }
 
     /// <summary>
-    /// 在这块磁贴岛上确认删除。浮层挂在窗口根上，不进 Viewbox，也不使用会激活主窗口的 ContentDialog。
+    /// 在独立桌面浮层上确认删除，避免受磁贴尺寸裁切，也不使用会激活主窗口的 ContentDialog。
     /// </summary>
     internal void ConfirmRemove(string message, Action onConfirm)
     {
         DismissConfirm();
-        if (Root.XamlRoot is null) return;
+        if (Root.XamlRoot is null || Handle == 0) return;
         ElementTheme theme = Root.ActualTheme;
         bool light = theme == ElementTheme.Light || (theme == ElementTheme.Default && BoardTheme.IsLight);
         ElementTheme cardTheme = light ? ElementTheme.Light : ElementTheme.Dark;
         SolidColorBrush text = new(BoardTheme.TextColorFor(light));
-        StackPanel body = new() { Spacing = 12, MaxWidth = 320 };
+        Grid body = new()
+        {
+            RowSpacing = 12,
+            RowDefinitions =
+            {
+                new RowDefinition { Height = GridLength.Auto },
+                new RowDefinition { Height = new GridLength(1, GridUnitType.Star) },
+                new RowDefinition { Height = GridLength.Auto }
+            }
+        };
         body.Children.Add(new TextBlock
         {
             Text = "删除这个科目",
@@ -351,13 +386,23 @@ internal sealed class DesktopTileWindow : DesktopSurfaceWindow
             Foreground = text,
             TextWrapping = TextWrapping.Wrap
         });
-        body.Children.Add(new TextBlock
+        ScrollViewer description = new()
         {
-            Text = message,
-            FontSize = 14,
-            Foreground = text,
-            TextWrapping = TextWrapping.Wrap
-        });
+            HorizontalScrollMode = ScrollMode.Disabled,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            VerticalScrollMode = ScrollMode.Enabled,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            Content = new TextBlock
+            {
+                Text = message,
+                FontSize = 14,
+                Foreground = text,
+                TextWrapping = TextWrapping.Wrap
+            }
+        };
+        Grid.SetRow(description, 1);
+        body.Children.Add(description);
         Button cancel = new()
         {
             Content = "取消", MinWidth = 88, HorizontalAlignment = HorizontalAlignment.Stretch,
@@ -374,6 +419,7 @@ internal sealed class DesktopTileWindow : DesktopSurfaceWindow
         StackPanel actions = new() { Orientation = Orientation.Horizontal, Spacing = 8, HorizontalAlignment = HorizontalAlignment.Right };
         actions.Children.Add(cancel);
         actions.Children.Add(confirm);
+        Grid.SetRow(actions, 2);
         body.Children.Add(actions);
         Border card = new()
         {
@@ -382,57 +428,157 @@ internal sealed class DesktopTileWindow : DesktopSurfaceWindow
             BorderThickness = new Thickness(1),
             CornerRadius = new CornerRadius(8),
             Padding = new Thickness(16),
-            MinWidth = 260,
             Child = body,
             RequestedTheme = light ? ElementTheme.Light : ElementTheme.Dark
         };
-        cancel.Click += (_, _) => DismissConfirm();
-        confirm.Click += (_, _) =>
+        DesktopConfirmWindow overlay = new(card, cancel, confirm, onConfirm, () =>
         {
-            confirm.IsEnabled = false;
-            cancel.IsEnabled = false;
-            DismissConfirm();
-            onConfirm();
-        };
-        card.KeyDown += (_, args) =>
-        {
-            if (args.Key != Windows.System.VirtualKey.Escape) return;
-            DismissConfirm();
-            args.Handled = true;
-        };
-        Popup popup = new()
-        {
-            Child = card,
-            IsLightDismissEnabled = true,
-            ShouldConstrainToRootBounds = false,
-            HorizontalOffset = 12,
-            VerticalOffset = 12
-        };
-        popup.Closed += (_, _) =>
-        {
-            if (!ReferenceEquals(_confirmPopup, popup)) return;
-            _confirmPopup = null;
-            Root.Children.Remove(popup);
-        };
-        _confirmPopup = popup;
-        Root.Children.Add(popup);
-        popup.XamlRoot = Root.XamlRoot;
-        // 等这次点击结束再打开。同一下指针抬起会被当成点到浮层外面，确认卡会立刻关掉。
-        Root.DispatcherQueue.TryEnqueue(() =>
-        {
-            if (!ReferenceEquals(_confirmPopup, popup) || Root.XamlRoot is null) return;
-            popup.IsOpen = true;
-            cancel.Focus(FocusState.Programmatic);
+            _confirmWindow = null;
         });
+        _confirmWindow = overlay;
+        overlay.Open(PixelBounds);
     }
 
     internal void DismissConfirm()
     {
-        if (_confirmPopup is not { } popup) return;
-        _confirmPopup = null;
-        popup.IsOpen = false;
-        Root.Children.Remove(popup);
+        _confirmWindow?.Close();
+        _confirmWindow = null;
     }
+
+    public override void CloseSurface()
+    {
+        DismissConfirm();
+        base.CloseSurface();
+    }
+}
+
+/// <summary>独立于磁贴尺寸的确认浮层，避免小磁贴宿主裁掉按钮或说明文字。</summary>
+internal sealed class DesktopConfirmWindow
+{
+    private readonly DesktopWidgetHost _host = new() { AnchorToDesktop = false };
+    private readonly Grid _root = new() { Background = null };
+    private readonly Border _card;
+    private readonly Button _cancel;
+    private readonly Action _onConfirm;
+    private readonly Action _onClosed;
+    private Microsoft.UI.Dispatching.DispatcherQueueTimer? _dismissTimer;
+    private bool _closed;
+    private bool _pointerWasDown;
+    private int _anchorX;
+    private int _anchorY;
+
+    internal Windows.Graphics.RectInt32 PixelBounds =>
+        new(_host.X, _host.Y, _host.Width, _host.Height);
+
+#if WORKTILES_UI_TESTS
+    internal Grid VerificationRoot => _root;
+#endif
+
+    public DesktopConfirmWindow(Border card, Button cancel, Button confirm, Action onConfirm, Action onClosed)
+    {
+        _card = card;
+        _cancel = cancel;
+        _onConfirm = onConfirm;
+        _onClosed = onClosed;
+        _root.Children.Add(card);
+        cancel.Click += (_, _) => Close();
+        confirm.Click += (_, _) =>
+        {
+            if (_closed) return;
+            confirm.IsEnabled = false;
+            cancel.IsEnabled = false;
+            Close();
+            _onConfirm();
+        };
+        card.KeyDown += (_, args) =>
+        {
+            if (args.Key != Windows.System.VirtualKey.Escape) return;
+            Close();
+            args.Handled = true;
+        };
+    }
+
+    public void Open(Windows.Graphics.RectInt32 tileBounds)
+    {
+        _anchorX = tileBounds.X + 12;
+        _anchorY = tileBounds.Y + 12;
+        _pointerWasDown = IsPointerButtonDown();
+        _root.Loaded += (_, _) => _root.DispatcherQueue.TryEnqueue(PlaceAndFocus);
+        _host.Create(_root, "WorkTilesConfirmRemove");
+        if (_host.Handle == 0) { Close(); return; }
+        // Attach the XAML island to the tile's monitor before reading its rasterization scale.
+        // Otherwise a popup opened from another-DPI monitor can be measured using the primary monitor's scale.
+        _host.MoveAndResize(_anchorX, _anchorY, 1, 1);
+        _host.SetInteractive(true);
+        _host.Show();
+    }
+
+    public void Close()
+    {
+        if (_closed) return;
+        _closed = true;
+        _dismissTimer?.Stop();
+        _dismissTimer = null;
+        _host.Dispose();
+        _onClosed();
+    }
+
+    private void PlaceAndFocus()
+    {
+        if (_closed || _root.XamlRoot is not { } xamlRoot) return;
+        double scale = xamlRoot.RasterizationScale;
+        Microsoft.UI.Windowing.DisplayArea area = Microsoft.UI.Windowing.DisplayArea.GetFromPoint(
+            new Windows.Graphics.PointInt32(_anchorX, _anchorY), Microsoft.UI.Windowing.DisplayAreaFallback.Nearest);
+        Windows.Graphics.RectInt32 work = area.WorkArea;
+        const double preferredWidth = 354;
+        const double preferredMaxHeight = 480;
+        int width = Math.Max(1, Math.Min(work.Width, (int)Math.Round(preferredWidth * scale)));
+        int maxHeight = Math.Min(work.Height, (int)Math.Ceiling(preferredMaxHeight * scale));
+        // Measure at the island's final width so a subsequent text wrap cannot steal room from the buttons.
+        _card.Measure(new Size(width / scale, double.PositiveInfinity));
+        int height = Math.Max(1, Math.Min(maxHeight, (int)Math.Ceiling(_card.DesiredSize.Height * scale)));
+        int x = Math.Clamp(_anchorX, work.X, Math.Max(work.X, work.X + work.Width - width));
+        int y = Math.Clamp(_anchorY, work.Y, Math.Max(work.Y, work.Y + work.Height - height));
+        _host.MoveAndResize(x, y, width, height);
+        _root.UpdateLayout();
+        _cancel.Focus(FocusState.Programmatic);
+        StartDismissWatch();
+    }
+
+    private void StartDismissWatch()
+    {
+        _dismissTimer = _root.DispatcherQueue.CreateTimer();
+        _dismissTimer.Interval = TimeSpan.FromMilliseconds(50);
+        _dismissTimer.Tick += (_, _) =>
+        {
+            bool down = IsPointerButtonDown();
+            bool escape = (GetAsyncKeyState(0x1B) & 0x8000) != 0;
+            if (escape || (down && !_pointerWasDown && !PointerInside())) Close();
+            _pointerWasDown = down;
+        };
+        _dismissTimer.Start();
+    }
+
+    private static bool IsPointerButtonDown() =>
+        (GetAsyncKeyState(0x01) & 0x8000) != 0 || (GetAsyncKeyState(0x02) & 0x8000) != 0;
+
+    private bool PointerInside()
+    {
+        if (!GetCursorPos(out DesktopWindowNative.DesktopPoint cursor) || !GetWindowRect(_host.Handle, out WindowRect rect)) return true;
+        return cursor.X >= rect.Left && cursor.X < rect.Right && cursor.Y >= rect.Top && cursor.Y < rect.Bottom;
+    }
+
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    private struct WindowRect { public int Left, Top, Right, Bottom; }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern short GetAsyncKeyState(int key);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool GetCursorPos(out DesktopWindowNative.DesktopPoint point);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool GetWindowRect(nint hwnd, out WindowRect rect);
 }
 /// <summary>
 /// 固定在桌面工作区右下角的控制窗。查看模式只有编辑和返回；
@@ -1172,6 +1318,55 @@ internal static class DesktopWindowNative
         DesktopWidgetHost.RestackDesktopGroup(commands.ToList(), tiles.ToList(), editing);
     }
 
+    /// <summary>将被遮挡的控制窗分段插到最上层磁贴正上方，保持普通窗口和磁贴的原有顺序。</summary>
+    public static void EnsureCommandsAboveTiles(IReadOnlyList<nint> commands, HashSet<nint> tiles)
+    {
+        if (commands.Count == 0 || tiles.Count == 0) return;
+        HashSet<nint> remaining = new(commands);
+        nint previous = 0;
+        for (nint hwnd = GetTopWindow(0); hwnd != 0; hwnd = GetWindow(hwnd, GwHwndNext))
+        {
+            if (remaining.Remove(hwnd) && remaining.Count == 0) return;
+            if (tiles.Contains(hwnd))
+            {
+                // 插在系统置顶窗口后面会继承置顶状态。HWND_TOP 在普通窗口层内排到最前。
+                nint anchor = previous == 0 || (GetWindowLong(previous, GwlExStyle) & WsExTopmost) != 0
+                    ? HwndTop : previous;
+                foreach (nint command in commands)
+                {
+                    if (!remaining.Contains(command)) continue;
+                    if (SetWindowPos(command, anchor, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate | SwpNoOwnerZOrder))
+                        anchor = command;
+                }
+                return;
+            }
+            previous = hwnd;
+        }
+    }
+
+    /// <summary>
+    /// 只把一块桌面窗口放到命令栏正下方。相比重排整组窗口，单次 SetWindowPos 不会让透明磁贴窗口反复重建表面。
+    /// 插入锚点取命令栏最底下的一扇窗，保证所有命令栏分段仍在磁贴之上。
+    /// </summary>
+    public static void StackWindowBelowCommands(nint window, IReadOnlyList<nint> commandHwnds)
+    {
+        if (window == 0) return;
+        List<nint> commands = [];
+        foreach (nint handle in commandHwnds)
+            if (handle != 0 && !commands.Contains(handle)) commands.Add(handle);
+        if (commands.Count == 0)
+        {
+            SetWindowPos(window, HwndTop, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate | SwpNoRedraw);
+            return;
+        }
+
+        // Raise the target first, then raise every command window above it.
+        // This makes the final order deterministic even after click activation or a system restack.
+        SetWindowPos(window, HwndTop, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate | SwpNoRedraw);
+        foreach (nint command in commands)
+            SetWindowPos(command, HwndTop, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate | SwpNoRedraw);
+    }
+
     [DllImport("user32.dll")]
     private static extern short GetAsyncKeyState(int virtualKey);
 
@@ -1182,6 +1377,28 @@ internal static class DesktopWindowNative
 
     [DllImport("user32.dll")]
     private static extern bool GetWindowRect(nint hwnd, out ScreenRect rect);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetWindowPos(nint hwnd, nint insertAfter, int x, int y, int width, int height, uint flags);
+
+    [DllImport("user32.dll")]
+    private static extern nint GetTopWindow(nint hwnd);
+
+    [DllImport("user32.dll")]
+    private static extern nint GetWindow(nint hwnd, uint command);
+
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongW")]
+    private static extern int GetWindowLong(nint hwnd, int index);
+
+    private const uint SwpNoSize = 0x0001;
+    private const uint SwpNoMove = 0x0002;
+    private const uint SwpNoActivate = 0x0010;
+    private const uint SwpNoRedraw = 0x0008;
+    private const uint SwpNoOwnerZOrder = 0x0200;
+    private const uint GwHwndNext = 2;
+    private const int GwlExStyle = -20;
+    private const int WsExTopmost = 0x00000008;
+    private static readonly nint HwndTop = 0;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct ScreenRect

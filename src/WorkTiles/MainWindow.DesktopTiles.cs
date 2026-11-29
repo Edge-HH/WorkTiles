@@ -35,6 +35,7 @@ public sealed partial class MainWindow
     private bool _syncingDesktop;
     private bool _desktopSyncPosted;
     private bool _desktopSyncAgain;
+    private bool _desktopCommandLayerRepairPosted;
     private double _desktopScale = 1;
     private int _desktopWorkX = int.MinValue;
     private int _desktopWorkY = int.MinValue;
@@ -42,6 +43,10 @@ public sealed partial class MainWindow
     private int _desktopWorkHeight;
     private uint _desktopDpi;
     private readonly DispatcherTimer _desktopCommandAnimTimer = new() { Interval = TimeSpan.FromMilliseconds(16) };
+    private readonly DispatcherTimer _desktopLayoutAnimTimer = new() { Interval = TimeSpan.FromMilliseconds(16) };
+    private readonly Dictionary<SubjectBoard, DesktopTileAnimation> _desktopLayoutAnimations = new(SubjectIdentity.Instance);
+    private long _desktopLayoutAnimStart;
+    private const double DesktopLayoutAnimationSeconds = 0.38;
     private bool _desktopCommandHidden;
     private long _desktopCommandActivity = Environment.TickCount64;
     private long _desktopCommandAnimStart;
@@ -66,9 +71,17 @@ public sealed partial class MainWindow
         Closed += (_, _) =>
         {
             _desktopClosed = true;
+            if (DesktopWidgetHost.TileMouseDown == RestackAfterDesktopTileClick)
+                DesktopWidgetHost.TileMouseDown = null;
+            if (DesktopWidgetHost.DesktopZOrderChanged == QueueDesktopCommandLayerRepair)
+                DesktopWidgetHost.DesktopZOrderChanged = null;
+            StopDesktopLayoutAnimation(restoreCorners: false);
             CloseDesktopSurfaces();
         };
         _desktopCommandAnimTimer.Tick += (_, _) => AdvanceDesktopCommandAnimation();
+        _desktopLayoutAnimTimer.Tick += (_, _) => AdvanceDesktopLayoutAnimation();
+        DesktopWidgetHost.TileMouseDown = RestackAfterDesktopTileClick;
+        DesktopWidgetHost.DesktopZOrderChanged = QueueDesktopCommandLayerRepair;
     }
 
     private bool DesktopTilesVisible => _settings.DesktopTilesEnabled && !_desktopTilesHidden;
@@ -125,7 +138,6 @@ public sealed partial class MainWindow
         foreach (DesktopTileWindow window in _desktopWindows.Values)
             window.SetEditing(editing);
         _desktopCommands?.SetEditing(editing);
-        StackDesktopCommand();
         _desktopCommandActivity = Environment.TickCount64;
         UpdateDesktopCommandAutoHide();
     }
@@ -303,12 +315,14 @@ public sealed partial class MainWindow
         }
         ElementTheme theme = RootShell.RequestedTheme;
         bool editing = DesktopEditActive;
+        bool needsRestack = false;
         foreach (SubjectBoard subject in ordered)
         {
             if (!_desktopWindows.TryGetValue(subject, out DesktopTileWindow? window))
             {
                 window = CreateDesktopWindow(subject);
                 _desktopWindows[subject] = window;
+                needsRestack = true;
             }
             WatchDesktopSubject(subject);
             window.ApplyTheme(theme);
@@ -317,12 +331,16 @@ public sealed partial class MainWindow
             window.SetEditing(editing);
             window.TitleText = subject.Name;
         }
-        _desktopCommands ??= CreateDesktopCommands();
+        if (_desktopCommands is null)
+        {
+            _desktopCommands = CreateDesktopCommands();
+            needsRestack = true;
+        }
         _desktopCommands.ApplyTheme(theme);
         _desktopCommands.SetEditing(editing);
         _desktopCommands.SetTilesHidden(false);
         ApplyDesktopCommandChrome();
-        ArrangeDesktopTiles();
+        ArrangeDesktopTiles(restackZOrder: needsRestack);
         }
         catch (Exception ex)
         {
@@ -339,6 +357,7 @@ public sealed partial class MainWindow
     private DesktopTileWindow CreateDesktopWindow(SubjectBoard subject)
     {
         DesktopTileWindow window = new() { TitleText = subject.Name, AboveTiles = false };
+        window.SetZoom(DesktopZoom);
         window.ApplyTheme(RootShell.RequestedTheme);
         window.ContentReady += () => AttachDesktopTile(window, subject);
         window.EnsureShown();
@@ -376,7 +395,10 @@ public sealed partial class MainWindow
         {
             _desktopDragSubject = subject;
             _desktopInsertIndex = -1;
+            StopDesktopLayoutAnimation(restoreCorners: true);
             if (_desktopWindows.TryGetValue(subject, out DesktopTileWindow? dragging)) dragging.BeginExternalDrag();
+            // 必须等窗口真正进入拖动后再提层，避免点击激活把磁贴重新抬到控制窗上方。
+            BringDesktopTileToFront(subject);
             UpdateDesktopInsertionLine();
         };
         tile.DesktopDragDelta += (_, _) =>
@@ -395,7 +417,12 @@ public sealed partial class MainWindow
             HideDesktopInsertionLine();
             if (dragged is not null) FinishDesktopDrag(dragged, insertAt);
         };
-        tile.DesktopResizeStarted += edge => BeginDesktopResize(subject, edge);
+        tile.DesktopResizeStarted += edge =>
+        {
+            StopDesktopLayoutAnimation(restoreCorners: true);
+            BeginDesktopResize(subject, edge);
+            BringDesktopTileToFront(subject);
+        };
         tile.DesktopResizeDelta += FollowDesktopResize;
         tile.DesktopResizeCompleted += FinishDesktopResize;
         tile.FormattingToolbarChanged += (toolbar, active) =>
@@ -574,7 +601,7 @@ public sealed partial class MainWindow
             foreach (SubjectBoard subject in ViewModel.Subjects.ToList())
                 if (TryApplyDesktopContentSize(subject)) changed = true;
             if (!changed) return;
-            ArrangeDesktopTiles();
+            ArrangeDesktopTiles(restackZOrder: false);
             ScheduleSave();
         }
         finally { _fittingDesktopContent = false; }
@@ -609,7 +636,7 @@ public sealed partial class MainWindow
         _settings.DesktopTilesAutoArrange = enabled;
         _desktopCommands?.SetAutoArrange(enabled);
         ScheduleSave();
-        if (enabled) ArrangeDesktopTiles();
+        if (enabled) ArrangeDesktopTiles(restackZOrder: false);
         else
         {
             PlaceDesktopCommands();
@@ -665,42 +692,51 @@ public sealed partial class MainWindow
     private void SetDesktopZoom(double zoom)
     {
         _settings.DesktopTilesZoom = Math.Clamp(zoom, 0.5, 2);
+        foreach (DesktopTileWindow window in _desktopWindows.Values)
+            window.SetZoom(DesktopZoom);
         _desktopCommands?.SetZoom(_settings.DesktopTilesZoom);
         ScheduleSave();
-        ArrangeDesktopTiles();
+        ArrangeDesktopTiles(restackZOrder: false);
     }
 
     private void FinishDesktopDrag(SubjectBoard subject, int insertAt)
     {
-        if (!DesktopEditActive || CurrentProject is null)
+        try
         {
-            ArrangeDesktopTiles();
-            return;
-        }
-        if (!_settings.DesktopTilesAutoArrange)
-        {
-            if (_desktopWindows.TryGetValue(subject, out DesktopTileWindow? moved)) SaveFreePosition(subject, moved.PixelBounds);
+            if (!DesktopEditActive || CurrentProject is null)
+            {
+                ArrangeDesktopTiles(restackZOrder: false);
+                return;
+            }
+            if (!_settings.DesktopTilesAutoArrange)
+            {
+                if (_desktopWindows.TryGetValue(subject, out DesktopTileWindow? moved)) SaveFreePosition(subject, moved.PixelBounds);
+                ScheduleSave();
+                return;
+            }
+            int from = _desktopSubjects.FindIndex(item => ReferenceEquals(item, subject));
+            if (from < 0 || insertAt < 0 || insertAt == from)
+            {
+                ArrangeDesktopTiles(restackZOrder: false);
+                return;
+            }
+            List<SubjectBoard> ordered = _desktopSubjects.ToList();
+            ordered.RemoveAt(from);
+            ordered.Insert(Math.Clamp(insertAt, 0, ordered.Count), subject);
+            _desktopSubjects.Clear();
+            _desktopSubjects.AddRange(ordered);
+            _settings.DesktopTileOrderIds ??= new();
+            _settings.DesktopTileOrderIds[CurrentProject.Id.ToString()] = ordered.Select(item => item.Id).ToList();
+            _settings.DesktopTileOrder ??= new();
+            _settings.DesktopTileOrder[CurrentProject.Id.ToString()] = ordered.Select(item => item.Name).ToList();
             ScheduleSave();
-            return;
+            ArrangeDesktopTiles(restackZOrder: false);
         }
-        int from = _desktopSubjects.FindIndex(item => ReferenceEquals(item, subject));
-        if (from < 0 || insertAt < 0 || insertAt == from)
+        finally
         {
-            ArrangeDesktopTiles();
-            return;
+            // 松手后的排列可能再次动过 Z 序，最后再单独把这块磁贴放回命令栏下方。
+            BringDesktopTileToFront(subject);
         }
-        List<SubjectBoard> ordered = _desktopSubjects.ToList();
-        ordered.RemoveAt(from);
-        ordered.Insert(Math.Clamp(insertAt, 0, ordered.Count), subject);
-        _desktopSubjects.Clear();
-        _desktopSubjects.AddRange(ordered);
-        _settings.DesktopTileOrderIds ??= new();
-        _settings.DesktopTileOrderIds[CurrentProject.Id.ToString()] = ordered.Select(item => item.Id).ToList();
-        _settings.DesktopTileOrder ??= new();
-        _settings.DesktopTileOrder[CurrentProject.Id.ToString()] = ordered.Select(item => item.Name).ToList();
-        ScheduleSave();
-        ArrangeDesktopTiles();
-        SyncDesktopTiles();
     }
 
     /// <summary>自动排列时按正在拖的窗口盖住哪一块槽来更新插入线和插入下标。关掉自动排列就只跟着光标走。</summary>
@@ -775,7 +811,8 @@ public sealed partial class MainWindow
         bool wasShowing = _desktopInsertLine?.IsShowing == true;
         _desktopInsertLine ??= new DesktopInsertionLineWindow();
         _desktopInsertLine.ShowGuide(left, top, width, height, vertical);
-        if (!wasShowing) StackDesktopCommand();
+        if (!wasShowing && _desktopCommands is not null)
+            DesktopWindowNative.StackWindowBelowCommands(_desktopInsertLine.Handle, _desktopCommands.Handles);
     }
 
     private void HideDesktopInsertionLine() => _desktopInsertLine?.HideGuide();
@@ -785,10 +822,10 @@ public sealed partial class MainWindow
         if (!TryGetDesktopWorkArea(out RectInt32 area, out uint dpi)) return;
         if (area.X == _desktopWorkX && area.Y == _desktopWorkY && area.Width == _desktopWorkWidth && area.Height == _desktopWorkHeight && dpi == _desktopDpi)
             return;
-        ArrangeDesktopTiles();
+        ArrangeDesktopTiles(restackZOrder: false);
     }
 
-    private void ArrangeDesktopTiles()
+    private void ArrangeDesktopTiles(bool restackZOrder = true)
     {
         if (_desktopClosed || !_settings.DesktopTilesEnabled || (_desktopSubjects.Count == 0 && _desktopCommands is null)) return;
         if (!TryGetDesktopWorkArea(out RectInt32 area, out uint dpi)) return;
@@ -809,6 +846,9 @@ public sealed partial class MainWindow
 
         DesktopWorkArea work = new(area.X / _desktopScale, area.Y / _desktopScale, area.Width / _desktopScale, area.Height / _desktopScale);
         double zoom = DesktopZoom;
+        bool animate = ShouldAnimateDesktopLayout();
+        if (animate && _desktopLayoutAnimTimer.IsEnabled)
+            StopDesktopLayoutAnimation(restoreCorners: true);
         if (_settings.DesktopTilesAutoArrange)
         {
             List<(double Width, double Height)> dips = _desktopSubjects.Select(DesktopTileDipSize).ToList();
@@ -819,21 +859,79 @@ public sealed partial class MainWindow
                 DesktopTileSlot slot = slots[i];
                 RectInt32 pixels = ToPixels(slot);
                 _desktopSlots.Add(pixels);
-                PlaceSubjectWindow(_desktopSubjects[i], pixels, dips[i].Width, dips[i].Height);
+                PlaceSubjectWindow(_desktopSubjects[i], pixels, animate);
                 RememberArrangedSlot(_desktopSubjects[i], slot);
             }
         }
-        else PlaceFreeTiles(work, zoom);
+        else PlaceFreeTiles(work, zoom, animate);
         PlaceDesktopCommands();
+        if (restackZOrder) StackDesktopCommand();
+    }
+
+    /// <summary>点击不应改变磁贴之间的层级；恢复组顺序并确保控制窗仍在磁贴上方。</summary>
+    private void RestackAfterDesktopTileClick(DesktopWidgetHost host)
+    {
+        if (_desktopCommands is null || host.Handle == 0) return;
+        bool isTile = false;
+        bool hasRaisedTile = false;
+        foreach (DesktopTileWindow window in _desktopWindows.Values)
+        {
+            if (window.Handle == host.Handle) isTile = true;
+            if (window.RaisedAboveSiblingTiles) hasRaisedTile = true;
+        }
+        if (!isTile) return;
+        // WM_MOUSEACTIVATE 返回后 Windows 还能再抬高磁贴，等本轮原生消息处理完再检查。
+        QueueDesktopCommandLayerRepair();
+        if (!hasRaisedTile) return;
+        foreach (DesktopTileWindow window in _desktopWindows.Values)
+            window.RaisedAboveSiblingTiles = false;
         StackDesktopCommand();
+    }
+
+    private void QueueDesktopCommandLayerRepair()
+    {
+        if (_desktopClosed || _desktopCommands is null || _desktopCommandLayerRepairPosted) return;
+        _desktopCommandLayerRepairPosted = true;
+        if (!DispatcherQueue.TryEnqueue(() =>
+        {
+            try { EnsureDesktopCommandLayer(); }
+            finally { _desktopCommandLayerRepairPosted = false; }
+        })) _desktopCommandLayerRepairPosted = false;
+    }
+
+    private void EnsureDesktopCommandLayer()
+    {
+        if (_desktopClosed || _desktopCommands is null || _desktopWindows.Count == 0) return;
+        HashSet<nint> tiles = [];
+        foreach (DesktopTileWindow window in _desktopWindows.Values)
+            if (window.Handle != 0) tiles.Add(window.Handle);
+        if (_desktopInsertLine is { IsShowing: true, Handle: var line } && line != 0)
+            tiles.Add(line);
+        DesktopWindowNative.EnsureCommandsAboveTiles(_desktopCommands.Handles, tiles);
+    }
+
+    /// <summary>
+    /// 只调整当前磁贴这一扇窗口的 Z 序：放到命令栏正下方、其他磁贴之上。
+    /// 不走整组重排，避免拖动时所有透明窗口一起重绘而闪白。
+    /// </summary>
+    private void BringDesktopTileToFront(SubjectBoard subject)
+    {
+        foreach (DesktopTileWindow window in _desktopWindows.Values)
+            window.RaisedAboveSiblingTiles = false;
+        if (!_desktopWindows.TryGetValue(subject, out DesktopTileWindow? front)) return;
+        front.RaisedAboveSiblingTiles = true;
+        if (_desktopCommands is not null)
+            DesktopWindowNative.StackWindowBelowCommands(front.Handle, _desktopCommands.Handles);
     }
 
     private void StackDesktopCommand()
     {
         if (_desktopCommands is null) return;
         List<nint> tiles = [];
-        foreach (DesktopTileWindow window in _desktopWindows.Values)
-            if (window.Handle != 0) tiles.Add(window.Handle);
+        // 按用户当前排列顺序堆叠，禁止使用窗口字典的创建顺序，否则进入编辑会看起来像又被重排了一次。
+        foreach (SubjectBoard subject in _desktopSubjects)
+            if (_desktopWindows.TryGetValue(subject, out DesktopTileWindow? window) && window.Handle != 0)
+                tiles.Add(window.Handle);
         if (_desktopInsertLine is { IsShowing: true, Handle: var line } && line != 0)
             tiles.Add(line);
         // 主窗口还在时先挂回桌面再沉底，避免编辑态的无主窗口被这次重排抬到主界面前面。
@@ -843,6 +941,12 @@ public sealed partial class MainWindow
         DesktopWindowNative.StackCommandAboveTiles(_desktopCommands.Handles, tiles, DesktopEditActive);
         if (!cover && DesktopEditActive)
             DesktopWidgetHost.RaiseVisibleHostsAboveDesktop();
+        // 组重排后再次确保被拖过的磁贴位于命令栏正下方。
+        foreach (DesktopTileWindow window in _desktopWindows.Values)
+        {
+            if (window.RaisedAboveSiblingTiles)
+                DesktopWindowNative.StackWindowBelowCommands(window.Handle, _desktopCommands.Handles);
+        }
     }
 
     private RectInt32 ToPixels(DesktopTileSlot slot) => new(
@@ -851,17 +955,95 @@ public sealed partial class MainWindow
         Math.Max(1, (int)Math.Round(slot.Width * _desktopScale)),
         Math.Max(1, (int)Math.Round(slot.Height * _desktopScale)));
 
-    private void PlaceSubjectWindow(SubjectBoard subject, RectInt32 pixels, double widthDip, double heightDip)
+    private bool ShouldAnimateDesktopLayout()
+    {
+        if (_desktopClosed || _desktopDragSubject is not null || _desktopResizeSubject is not null) return false;
+        foreach (DesktopTileWindow window in _desktopWindows.Values)
+            if (window.Handle != 0 && window.PixelBounds.Width > 1 && window.PixelBounds.Height > 1) return true;
+        return false;
+    }
+
+    /// <summary>自动排列/自动尺寸产生的位移和缩放使用三次缓出曲线，避免窗口直接跳位。</summary>
+    private bool TryAnimateDesktopWindow(SubjectBoard subject, DesktopTileWindow window, RectInt32 target)
+    {
+        RectInt32 start = window.PixelBounds;
+        if (start.Width <= 1 || start.Height <= 1) return false;
+        if (start.X == target.X && start.Y == target.Y && start.Width == target.Width && start.Height == target.Height)
+            return false;
+        (double targetWidthDip, double targetHeightDip) = TileContentSizeForBounds(target);
+        double startWidthDip = window.Tile?.Width ?? targetWidthDip;
+        double startHeightDip = window.Tile?.Height ?? targetHeightDip;
+        if (_desktopLayoutAnimations.Count == 0) _desktopLayoutAnimStart = Environment.TickCount64;
+        if (!_desktopLayoutAnimations.ContainsKey(subject))
+        {
+            if (start.Width != target.Width || start.Height != target.Height)
+                window.SetRegionRadius(0); // 尺寸在变时先去掉旧圆角区域，避免内容被旧区域裁掉。
+            window.SetBoundsAnimationActive(true);
+        }
+        _desktopLayoutAnimations[subject] = new DesktopTileAnimation(
+            start, target, startWidthDip, startHeightDip, targetWidthDip, targetHeightDip);
+        if (!_desktopLayoutAnimTimer.IsEnabled) _desktopLayoutAnimTimer.Start();
+        return true;
+    }
+
+    private void AdvanceDesktopLayoutAnimation()
+    {
+        double t = Math.Clamp((Environment.TickCount64 - _desktopLayoutAnimStart) / (DesktopLayoutAnimationSeconds * 1000), 0, 1);
+        double eased = 1 - Math.Pow(1 - t, 3);
+        foreach ((SubjectBoard subject, DesktopTileAnimation animation) in _desktopLayoutAnimations)
+        {
+            if (!_desktopWindows.TryGetValue(subject, out DesktopTileWindow? window)) continue;
+            RectInt32 start = animation.Start;
+            RectInt32 target = animation.Target;
+            double widthDip = animation.StartWidthDip + (animation.TargetWidthDip - animation.StartWidthDip) * eased;
+            double heightDip = animation.StartHeightDip + (animation.TargetHeightDip - animation.StartHeightDip) * eased;
+            // 随窗口更新布局尺寸，文字缩放倍率保持固定。
+            if (window.Tile is { } tile &&
+                (Math.Abs(widthDip - animation.StartWidthDip) > 0.01 || Math.Abs(heightDip - animation.StartHeightDip) > 0.01))
+                tile.FitDisplaySize(widthDip, heightDip);
+            window.Place(
+                (int)Math.Round(start.X + (target.X - start.X) * eased),
+                (int)Math.Round(start.Y + (target.Y - start.Y) * eased),
+                Math.Max(1, (int)Math.Round(start.Width + (target.Width - start.Width) * eased)),
+                Math.Max(1, (int)Math.Round(start.Height + (target.Height - start.Height) * eased)));
+        }
+        if (t >= 1) StopDesktopLayoutAnimation(restoreCorners: true);
+        EnsureDesktopCommandLayer();
+    }
+
+    private void StopDesktopLayoutAnimation(bool restoreCorners)
+    {
+        _desktopLayoutAnimTimer.Stop();
+        _desktopLayoutAnimations.Clear();
+        foreach (DesktopTileWindow window in _desktopWindows.Values)
+            window.SetBoundsAnimationActive(false);
+        if (!restoreCorners) return;
+        foreach (DesktopTileWindow window in _desktopWindows.Values)
+        {
+            if (window.Handle != 0)
+                ApplyDesktopCorner(window);
+        }
+    }
+
+    private void PlaceSubjectWindow(SubjectBoard subject, RectInt32 pixels, bool animate)
     {
         if (ReferenceEquals(subject, _desktopDragSubject) || ReferenceEquals(subject, _desktopResizeSubject)) return;
         if (!_desktopWindows.TryGetValue(subject, out DesktopTileWindow? window)) return;
+        if (animate && TryAnimateDesktopWindow(subject, window, pixels)) return;
+        (double widthDip, double heightDip) = TileContentSizeForBounds(pixels);
         if (window.Tile is { } tile && (Math.Abs(tile.Width - widthDip) > 0.5 || Math.Abs(tile.Height - heightDip) > 0.5))
             tile.FitDisplaySize(widthDip, heightDip);
         window.Place(pixels.X, pixels.Y, pixels.Width, pixels.Height);
         ApplyDesktopCorner(window);
     }
 
-    private void PlaceFreeTiles(DesktopWorkArea work, double zoom)
+    private (double Width, double Height) TileContentSizeForBounds(RectInt32 bounds)
+    {
+        double scale = Math.Max(0.01, _desktopScale * DesktopZoom);
+        return (Math.Max(1, bounds.Width / scale), Math.Max(1, bounds.Height / scale));
+    }
+
+    private void PlaceFreeTiles(DesktopWorkArea work, double zoom, bool animate)
     {
         List<DesktopTilePlacement> list = Placements();
         List<DesktopTilePlacement> pool = list.ToList();
@@ -911,7 +1093,7 @@ public sealed partial class MainWindow
                 ScheduleSave();
             }
             occupied.Add((saved.X, saved.Y, width, height));
-            PlaceSubjectWindow(subject, pixels, dipWidth, dipHeight);
+            PlaceSubjectWindow(subject, pixels, animate);
         }
     }
 
@@ -1009,6 +1191,7 @@ public sealed partial class MainWindow
         int bottom = _desktopWorkY + _desktopWorkHeight - margin;
         _desktopCommands.PlaceGroup(right, bottom, _desktopScale);
         if (_desktopCommandHidden) ApplyDesktopCommandHiddenPose(_desktopCommandAnimTimer.IsEnabled);
+        EnsureDesktopCommandLayer();
     }
 
     /// <summary>桌面控制窗沿用软件控制窗的自动隐藏：只在查看模式、空闲达到设定时间后隐藏。</summary>
@@ -1112,6 +1295,7 @@ public sealed partial class MainWindow
 
     private void CloseDesktopTileWindows()
     {
+        StopDesktopLayoutAnimation(restoreCorners: false);
         foreach (SubjectBoard subject in _desktopKnownNames.Keys.ToList())
             subject.PropertyChanged -= DesktopSubject_PropertyChanged;
         _desktopKnownNames.Clear();
@@ -1222,8 +1406,12 @@ public sealed partial class MainWindow
         window.Tile?.FitDisplaySize(width, height);
         if (!_settings.DesktopTilesAutoArrange) SaveFreePosition(subject, bounds);
         ScheduleSave();
-        if (_settings.DesktopTilesAutoArrange) ArrangeDesktopTiles();
+        if (_settings.DesktopTilesAutoArrange) ArrangeDesktopTiles(restackZOrder: false);
     }
+
+    private readonly record struct DesktopTileAnimation(
+        RectInt32 Start, RectInt32 Target,
+        double StartWidthDip, double StartHeightDip, double TargetWidthDip, double TargetHeightDip);
 
     /// <summary>科目没有稳定 Id，桌面窗口按对象身份对应，避免同名科目共用一块窗口。</summary>
     private sealed class SubjectIdentity : IEqualityComparer<SubjectBoard>

@@ -135,9 +135,10 @@ public sealed partial class MainWindow : Window
             ?? typeof(MainWindow).Assembly.GetName().Version?.ToString() ?? "未知版本";
         RefreshMicrophoneDevices();
         ExtendsContentIntoTitleBar = true;
-        SetTitleBar(DragRegion);
         SystemBackdrop = new PersistentMicaBackdrop();
         InitializeAppWindow();
+        SetTitleBar(TopBarHost);
+        InitializeTitleBarRegions();
         InitializeDesktopTiles();
         InitializeTimersAndServices();
         InitializePresentationBehavior();
@@ -580,11 +581,36 @@ public sealed partial class MainWindow : Window
             else HideRichTextToolbar(toolbar);
         };
         tile.InkActivated += subject => { _activeInkSubject = subject; UpdateInkSubjectLabel(); };
+        // 拖动或缩放开始时把磁贴提到所有同级磁贴之上，松手后保持这个层级。
+        tile.RaiseToFrontRequested += () => BringBoardTileToFront(tile);
         tile.ApplyAppearance(_settings);
         tile.SetEditing(_isEditing);
         Canvas.SetLeft(tile, subject.X);
         Canvas.SetTop(tile, subject.Y);
         BoardCanvas.Children.Add(tile);
+        BringBoardTileToFront(tile);
+    }
+
+    /// <summary>把磁贴放到同级最上层。只改 Canvas.ZIndex，不重排子元素，避免打断正在进行的拖拽。</summary>
+    private void BringBoardTileToFront(SubjectTileControl tile)
+    {
+        if (!ReferenceEquals(tile.Parent, BoardCanvas)) return;
+        SubjectTileControl[] tiles = BoardCanvas.Children.OfType<SubjectTileControl>().ToArray();
+        int highest = Canvas.GetZIndex(tile);
+        foreach (SubjectTileControl sibling in tiles)
+        {
+            if (!ReferenceEquals(sibling, tile))
+                highest = Math.Max(highest, Canvas.GetZIndex(sibling));
+        }
+        if (highest == int.MaxValue)
+        {
+            // 长时间运行后 ZIndex 可能达到上限，按当前顺序重新编号后再置顶。
+            int order = 0;
+            foreach (SubjectTileControl sibling in tiles.OrderBy(candidate => Canvas.GetZIndex(candidate)))
+                Canvas.SetZIndex(sibling, order++);
+            highest = order - 1;
+        }
+        Canvas.SetZIndex(tile, highest + 1);
     }
 
     private void SetTilesEditing(bool editing)
@@ -643,6 +669,8 @@ public sealed partial class MainWindow : Window
         // 先留一份旧坐标，排好后从这些视觉位置缓出到新槽位。
         Dictionary<SubjectBoard, Point> previousPositions = ViewModel.Subjects
             .ToDictionary(subject => subject, subject => new Point(subject.X, subject.Y));
+        Dictionary<SubjectBoard, Size> previousSizes = ViewModel.Subjects
+            .ToDictionary(subject => subject, subject => new Size(subject.TileWidth, subject.TileHeight));
         bool aligned = _settings.AutoLayoutResize && _settings.AutoLayoutAlign;
         double grid = IsGridSnappingEnabled && _settings.AutoLayoutAlign ? GridSize : 0;
         double gap = _settings.AutoLayoutGap;
@@ -730,7 +758,7 @@ public sealed partial class MainWindow : Window
             Canvas.SetTop(tile, subject.Y);
         }
         AlignmentCanvas.Children.Clear();
-        AnimateTilesToArrangedLayout(previousPositions);
+        AnimateTilesToArrangedLayout(previousPositions, previousSizes);
         ScheduleSave();
         // 画板边界与桌面磁贴同步放在下一轮低优先级任务里，先让动画提交出第一帧。
         DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
@@ -742,25 +770,36 @@ public sealed partial class MainWindow : Window
     }
 
     /// <summary>
-    /// 自动排列的视觉过渡：磁贴布局已经落在目标槽位，这里只给渲染层加旧位置到零的位移，
-    /// 用三次缓出曲线让起步快、收尾慢。模型坐标和保存数据不受动画影响。
+    /// 自动排列的视觉过渡：位置用渲染层位移，尺寸直接动画磁贴的宽高，让边框和内部布局一起变化而不是把文字整体拉伸。
+    /// 使用三次缓出曲线，模型坐标和保存数据不受动画影响。
     /// </summary>
-    private void AnimateTilesToArrangedLayout(IReadOnlyDictionary<SubjectBoard, Point> previousPositions)
+    private void AnimateTilesToArrangedLayout(
+        IReadOnlyDictionary<SubjectBoard, Point> previousPositions,
+        IReadOnlyDictionary<SubjectBoard, Size> previousSizes)
     {
         _arrangeTilesAnimation?.Stop();
         _arrangeTilesAnimation = null;
         Storyboard storyboard = new();
-        List<(SubjectTileControl Tile, TranslateTransform Transform)> animated = [];
+        List<(SubjectBoard Subject, SubjectTileControl Tile, TranslateTransform? Transform, bool SizeAnimated)> animated = [];
         foreach (SubjectBoard subject in ViewModel.Subjects)
         {
-            if (!previousPositions.TryGetValue(subject, out Point previous) || FindTile(subject) is not { } tile) continue;
-            double offsetX = previous.X - subject.X, offsetY = previous.Y - subject.Y;
-            if (Math.Abs(offsetX) < .5 && Math.Abs(offsetY) < .5) continue;
+            if (FindTile(subject) is not { } tile) continue;
+            bool hasPosition = previousPositions.TryGetValue(subject, out Point previous);
+            bool hasSize = previousSizes.TryGetValue(subject, out Size previousSize);
+            double offsetX = hasPosition ? previous.X - subject.X : 0;
+            double offsetY = hasPosition ? previous.Y - subject.Y : 0;
+            bool positionChanged = Math.Abs(offsetX) >= .5 || Math.Abs(offsetY) >= .5;
+            bool sizeChanged = hasSize &&
+                (Math.Abs(previousSize.Width - subject.TileWidth) >= .5 || Math.Abs(previousSize.Height - subject.TileHeight) >= .5);
+            if (!positionChanged && !sizeChanged) continue;
 
-            TranslateTransform transform = new() { X = offsetX, Y = offsetY };
-            tile.RenderTransform = transform;
-            animated.Add((tile, transform));
-            void AddAnimation(string property, double from, double to)
+            TranslateTransform? transform = null;
+            if (positionChanged)
+            {
+                transform = new TranslateTransform { X = offsetX, Y = offsetY };
+                tile.RenderTransform = transform;
+            }
+            void AddAnimation(DependencyObject target, string property, double from, double to)
             {
                 DoubleAnimation animation = new()
                 {
@@ -770,20 +809,33 @@ public sealed partial class MainWindow : Window
                     EnableDependentAnimation = true,
                     EasingFunction = new PowerEase { Power = 3, EasingMode = EasingMode.EaseOut }
                 };
-                Storyboard.SetTarget(animation, transform);
+                Storyboard.SetTarget(animation, target);
                 Storyboard.SetTargetProperty(animation, property);
                 storyboard.Children.Add(animation);
             }
-            AddAnimation("X", offsetX, 0);
-            AddAnimation("Y", offsetY, 0);
+            if (transform is not null)
+            {
+                AddAnimation(transform, "X", offsetX, 0);
+                AddAnimation(transform, "Y", offsetY, 0);
+            }
+            if (sizeChanged)
+            {
+                AddAnimation(tile, "Width", previousSize.Width, subject.TileWidth);
+                AddAnimation(tile, "Height", previousSize.Height, subject.TileHeight);
+            }
+            animated.Add((subject, tile, transform, sizeChanged));
         }
         if (storyboard.Children.Count == 0) return;
 
         _arrangeTilesAnimation = storyboard;
         storyboard.Completed += (_, _) =>
         {
-            foreach ((SubjectTileControl tile, TranslateTransform transform) in animated)
-                if (ReferenceEquals(tile.RenderTransform, transform)) tile.RenderTransform = null;
+            storyboard.Stop();
+            foreach ((SubjectBoard _, SubjectTileControl tile, TranslateTransform? transform, bool sizeAnimated) in animated)
+            {
+                if (transform is not null && ReferenceEquals(tile.RenderTransform, transform)) tile.RenderTransform = null;
+                if (sizeAnimated) tile.ApplyModelLayout();
+            }
             if (ReferenceEquals(_arrangeTilesAnimation, storyboard)) _arrangeTilesAnimation = null;
         };
         storyboard.Begin();

@@ -63,6 +63,20 @@ public partial class App : Application
 #if WORKTILES_UI_TESTS
         // LaunchArgs 只解析常规启动开关；验证分支仍按子串匹配 --verify-*，这里保留原始命令行供其使用。
         string commandLine = string.Join(' ', Environment.GetCommandLineArgs().Skip(1));
+        if (commandLine.Contains("--verify-desktop-command-layer", StringComparison.OrdinalIgnoreCase))
+        {
+            _window = new MainWindow(false, "verification");
+            _window.ScheduleDesktopCommandLayerVerification();
+            _window.Activate();
+            return;
+        }
+        if (commandLine.Contains("--verify-desktop-confirm", StringComparison.OrdinalIgnoreCase))
+        {
+            _window = new MainWindow(false, "verification");
+            _window.ScheduleDesktopConfirmVerification();
+            _window.Activate();
+            return;
+        }
         if (commandLine.Contains("--verify-media-performance", StringComparison.OrdinalIgnoreCase))
         {
             _window = new MainWindow(false, "verification");

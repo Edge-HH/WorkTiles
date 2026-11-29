@@ -21,6 +21,238 @@ public sealed partial class MainWindow
 {
     // 真实按键注入期间记住测试窗口；每次投递前复查前台，避免按键落到用户窗口。
     private nint _verificationHwnd;
+
+    internal void ScheduleDesktopCommandLayerVerification()
+    {
+        RootShell.Loaded += async (_, _) =>
+        {
+            string output = Path.Combine(AppContext.BaseDirectory, "verification");
+            Directory.CreateDirectory(output);
+            List<string> evidence = [];
+            bool failed = false;
+            void Check(bool condition, string message)
+            {
+                failed |= !condition;
+                evidence.Add((condition ? "PASS: " : "FAIL: ") + message);
+            }
+
+            try
+            {
+                var work = DisplayArea.GetFromWindowId(_appWindow!.Id, DisplayAreaFallback.Nearest).WorkArea;
+                SubjectBoard subject = new() { Name = "Z-order verification" };
+                DesktopTileWindow tile = new() { TitleText = subject.Name };
+                _desktopWindows.Add(subject, tile);
+                _desktopSubjects.Add(subject);
+                DesktopCommandWindow commands = _desktopCommands = new();
+                commands.SetEditing(true);
+                commands.ShowFormatting(new Button { Content = "Formatting" });
+                commands.PlaceGroup(work.X + work.Width - 16, work.Y + work.Height - 16, 1);
+                int x = commands.HomeBounds.X;
+                int y = commands.HomeBounds.Y - 120;
+                tile.Place(x, y, commands.HomeBounds.Width, 80);
+                tile.SetInteractive(true);
+                await Task.Delay(100);
+
+                const uint zOrderOnly = 0x0002 | 0x0001 | 0x0010;
+                SetActiveWindowForDesktopLayerCheck(WindowHandle);
+                SetWindowPos(tile.Handle, WindowHandle, 0, 0, 0, 0, zOrderOnly);
+                foreach (nint command in commands.Handles)
+                    SetWindowPos(command, WindowHandle, 0, 0, 0, 0, zOrderOnly);
+                Check(commands.Handles.Count == 3 && CommandsAboveTile(), "all three command segments start above the tile");
+
+                var target = new Windows.Graphics.RectInt32(x, y, commands.HomeBounds.Width, 120 + commands.HomeBounds.Height);
+                Check(TryAnimateDesktopWindow(subject, tile, target), "the overlapping bounds are reached through the layout animation");
+                _desktopLayoutAnimTimer.Stop();
+                SetWindowPos(tile.Handle, WindowHandle, 0, 0, 0, 0, zOrderOnly);
+                Check(!CommandsAboveTile(), "the OS accepted the tile promotion before the next animation frame");
+                _desktopLayoutAnimStart = Environment.TickCount64 - 250;
+                AdvanceDesktopLayoutAnimation();
+                Check(tile.PixelBounds.Y + tile.PixelBounds.Height > commands.HomeBounds.Y && CommandsAboveTile(),
+                    "every control segment stays above the overlapping tile during expansion");
+                Check(commands.Handles.All(command => WindowsAbove(command).Contains(WindowHandle)),
+                    "repair leaves the ordinary covering window above the desktop controls");
+                _desktopLayoutAnimStart = Environment.TickCount64 - 500;
+                AdvanceDesktopLayoutAnimation();
+                Check(tile.PixelBounds.Equals(target) && CommandsAboveTile(), "control segments remain above the tile at its final size");
+
+                // Drive the native mouse-activation path without moving the user's pointer.
+                const uint wmMouseActivate = 0x0021;
+                const int htClientAndLeftButtonDown = 0x02010001;
+                nint activate = SendMessageForDesktopLayerCheck(tile.Handle, wmMouseActivate, tile.Handle, htClientAndLeftButtonDown);
+                Check(activate == 1, "the editing tile accepts mouse activation");
+                if (activate == 1) SetActiveWindowForDesktopLayerCheck(tile.Handle);
+                await Task.Delay(100);
+                Check(GetActiveWindowForDesktopLayerCheck() == tile.Handle && CommandsAboveTile(),
+                    "an activated editing tile keeps focus with every control segment above it");
+
+                bool CommandsAboveTile() => commands.Handles.All(WindowsAbove(tile.Handle).Contains);
+
+                static HashSet<nint> WindowsAbove(nint window)
+                {
+                    HashSet<nint> above = [];
+                    const uint gwHwndPrev = 3;
+                    for (nint hwnd = GetWindowForDesktopLayerCheck(window, gwHwndPrev); hwnd != 0; hwnd = GetWindowForDesktopLayerCheck(hwnd, gwHwndPrev))
+                        if (!above.Add(hwnd)) break;
+                    return above;
+                }
+            }
+            catch (Exception ex) { failed = true; evidence.Add(ex.ToString()); }
+            finally
+            {
+                evidence.Add(failed ? "DESKTOP_COMMAND_LAYER_FAILED" : "DESKTOP_COMMAND_LAYER_OK");
+                File.WriteAllLines(Path.Combine(output, "desktop-command-layer-result.txt"), evidence);
+                Close();
+            }
+        };
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "SetActiveWindow")]
+    private static extern nint SetActiveWindowForDesktopLayerCheck(nint hwnd);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "GetActiveWindow")]
+    private static extern nint GetActiveWindowForDesktopLayerCheck();
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "GetWindow")]
+    private static extern nint GetWindowForDesktopLayerCheck(nint hwnd, uint command);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "SendMessageW")]
+    private static extern nint SendMessageForDesktopLayerCheck(nint hwnd, uint message, nint wParam, nint lParam);
+
+    internal void ScheduleDesktopConfirmVerification()
+    {
+        RootShell.Loaded += async (_, _) =>
+        {
+            string output = Path.Combine(AppContext.BaseDirectory, "verification");
+            Directory.CreateDirectory(output);
+            List<string> evidence = [];
+            DesktopTileWindow? window = null;
+            bool failed = false;
+            try
+            {
+                void Check(bool condition, string message)
+                {
+                    failed |= !condition;
+                    evidence.Add((condition ? "PASS: " : "FAIL: ") + message);
+                }
+
+                var work = DisplayArea.GetFromWindowId(_appWindow!.Id, DisplayAreaFallback.Nearest).WorkArea;
+                double scale = RootShell.XamlRoot.RasterizationScale;
+                evidence.Add($"Monitor scale: {scale:P0}");
+                SubjectBoard subject = new() { Name = "语文", TileWidth = 280, TileHeight = 200 };
+                subject.Entries.Add(new HomeworkEntry { Content = "作业不收wdw\nqwdq\n999" });
+                // Exercise the same island, tile control, and confirmation content used by desktop editing.
+                window = new DesktopTileWindow { AboveTiles = true };
+                window.ApplyTheme(ElementTheme.Dark);
+                window.SetEditing(true);
+                TaskCompletionSource ready = new();
+                window.ContentReady += () => ready.TrySetResult();
+                void PlaceTile(double zoom)
+                {
+                    window.SetZoom(zoom);
+                    int width = (int)Math.Round(subject.TileWidth * zoom * scale);
+                    int height = (int)Math.Round(subject.TileHeight * zoom * scale);
+                    window.Place(work.X + work.Width - width, work.Y + work.Height - height, width, height);
+                }
+                PlaceTile(.5);
+                await ready.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                AutofillPopup popup = new();
+                SubjectTileControl tile = new(subject, _ => { }, _ => { }, _ => { }, _ => { }, _ => Task.CompletedTask,
+                    () => { }, _settings) { LockBoardGeometry = true };
+                window.Attach(tile, popup);
+                tile.SetEditing(true);
+                tile.FitDisplaySize(subject.TileWidth, subject.TileHeight);
+                Grid tileRoot = window.VerificationRoot;
+                async Task VerifyTileAsync(string scenario, string imageName)
+                {
+                    await Task.Delay(150);
+                    Rect tileRect = tile.TransformToVisual(tileRoot).TransformBounds(new Rect(0, 0, tile.ActualWidth, tile.ActualHeight));
+                    Check(Math.Abs(tileRect.Width - tileRoot.ActualWidth) < 1 && Math.Abs(tileRect.Height - tileRoot.ActualHeight) < 1,
+                        $"{scenario} tile frame fills the XAML island");
+                    var bounds = window.PixelBounds;
+                    var (bitmapWidth, bitmapHeight, pixels) = await SaveVisualAsync(tileRoot,
+                        Path.Combine(output, imageName), bounds.Width, bounds.Height);
+                    var accent = subject.AccentBrush.Color;
+                    bool HasBorder(int x, int y, int dx, int dy)
+                    {
+                        int depth = Math.Max(2, (int)Math.Ceiling(4 * scale));
+                        for (int i = 0; i < depth; i++, x += dx, y += dy)
+                        {
+                            int p = 4 * (y * bitmapWidth + x);
+                            int alpha = pixels[p + 3];
+                            if (alpha >= 160 && Math.Abs(pixels[p] * 255 / alpha - accent.B) <= 16
+                                && Math.Abs(pixels[p + 1] * 255 / alpha - accent.G) <= 16
+                                && Math.Abs(pixels[p + 2] * 255 / alpha - accent.R) <= 16)
+                                return true;
+                        }
+                        return false;
+                    }
+                    Check(HasBorder(0, bitmapHeight / 2, 1, 0) && HasBorder(bitmapWidth / 2, 0, 0, 1),
+                        $"{scenario} tile renders its left and top borders");
+                    Check(HasBorder(bitmapWidth - 1, bitmapHeight / 2, -1, 0)
+                        && HasBorder(bitmapWidth / 2, bitmapHeight - 1, 0, -1),
+                        $"{scenario} tile renders its right and bottom borders");
+                }
+
+                async Task VerifyConfirmationAsync(string scenario, string imageName, bool needsScrolling)
+                {
+                    ConfirmDesktopDelete(window, subject);
+                    await Task.Delay(250);
+                    DesktopConfirmWindow overlay = window.VerificationConfirmation ?? throw new InvalidOperationException("Confirmation did not open.");
+                    var bounds = overlay.PixelBounds;
+                    Check(bounds.Width > 1 && bounds.Height > 1 && bounds.X >= work.X && bounds.Y >= work.Y
+                        && bounds.X + bounds.Width <= work.X + work.Width
+                        && bounds.Y + bounds.Height <= work.Y + work.Height,
+                        $"{scenario} confirmation stays within the monitor work area at the lower-right edge");
+                    Grid confirmRoot = overlay.VerificationRoot;
+                    await SaveVisualAsync(confirmRoot, Path.Combine(output, imageName), bounds.Width, bounds.Height);
+                    Button[] buttons = FindVisuals<Button>(confirmRoot).Where(b => b.Content is "取消" or "确定").ToArray();
+                    Check(buttons.Length == 2, $"{scenario} confirmation contains both action buttons");
+                    foreach (Button button in buttons)
+                    {
+                        Rect buttonSize = new(0, 0, button.ActualWidth, button.ActualHeight);
+                        bool fullyArranged = buttonSize.Width > 0 && buttonSize.Height > 0;
+                        for (FrameworkElement element = button; element != confirmRoot;)
+                        {
+                            if (VisualTreeHelper.GetParent(element) is not FrameworkElement parent) break;
+                            Rect slot = LayoutInformation.GetLayoutSlot(element);
+                            Rect visibleBounds = button.TransformToVisual(parent).TransformBounds(buttonSize);
+                            fullyArranged &= visibleBounds.Top >= slot.Top - .5 && visibleBounds.Bottom <= slot.Bottom + .5
+                                && visibleBounds.Left >= slot.Left - .5 && visibleBounds.Right <= slot.Right + .5;
+                            element = parent;
+                        }
+                        Check(fullyArranged, $"{scenario} {button.Content} button fully fits its XAML layout slots");
+                    }
+                    if (needsScrolling)
+                    {
+                        ScrollViewer? description = FindVisuals<ScrollViewer>(confirmRoot).SingleOrDefault();
+                        if (description is { ScrollableHeight: > 0, ViewportHeight: > 0 })
+                        {
+                            description.ChangeView(null, description.ScrollableHeight, null, disableAnimation: true);
+                            await Task.Delay(150);
+                        }
+                        Check(description is { VerticalOffset: > 0 }, "long confirmation message scrolls independently of the actions");
+                    }
+                    window.DismissConfirm();
+                }
+
+                await VerifyTileAsync("50%", "small-tile.png");
+                await VerifyConfirmationAsync("50%", "desktop-confirm.png", needsScrolling: false);
+                PlaceTile(1);
+                await VerifyTileAsync("100%", "full-size-tile.png");
+                subject.Name = string.Concat(Enumerable.Repeat("很长的科目名称", 120));
+                await VerifyConfirmationAsync("long message", "desktop-confirm-long.png", needsScrolling: true);
+            }
+            catch (Exception ex) { failed = true; evidence.Add(ex.ToString()); }
+            finally
+            {
+                window?.CloseSurface();
+                evidence.Add(failed ? "DESKTOP_CONFIRM_VERIFICATION_FAILED" : "DESKTOP_CONFIRM_VERIFICATION_OK");
+                File.WriteAllLines(Path.Combine(output, "desktop-confirm-result.txt"), evidence);
+                Close();
+            }
+        };
+    }
+
     internal void ScheduleFullScreenHintVerification()
     {
         RootShell.Loaded += async (_, _) =>
@@ -2668,14 +2900,16 @@ public sealed partial class MainWindow
         await Task.Delay(150);
     }
 
-    private static async Task SaveVisualAsync(UIElement visual, string path, int width, int height)
+    private static async Task<(int Width, int Height, byte[] Pixels)> SaveVisualAsync(UIElement visual, string path, int width, int height)
     {
         RenderTargetBitmap bitmap = new(); await bitmap.RenderAsync(visual, width, height);
         using var memory = new Windows.Storage.Streams.InMemoryRandomAccessStream();
         BitmapEncoder encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, memory);
-        encoder.SetPixelData(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied, (uint)bitmap.PixelWidth, (uint)bitmap.PixelHeight, 96, 96, (await bitmap.GetPixelsAsync()).ToArray());
+        byte[] pixels = (await bitmap.GetPixelsAsync()).ToArray();
+        encoder.SetPixelData(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied, (uint)bitmap.PixelWidth, (uint)bitmap.PixelHeight, 96, 96, pixels);
         await encoder.FlushAsync(); memory.Seek(0);
         using Stream source = memory.AsStreamForRead(); using FileStream target = File.Create(path); await source.CopyToAsync(target);
+        return (bitmap.PixelWidth, bitmap.PixelHeight, pixels);
     }
 
     private static bool AccentCheckedFill(ToggleButton button, bool light)
