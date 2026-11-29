@@ -110,9 +110,13 @@ if ($xaml -notmatch 'Content="网格" Tag="AppearanceGrid"' -or
 if ($theme -notmatch 'x:Key="WidgetSelectionBorderStyle"' -or
     $theme -notmatch 'Glyph="&#xE0D1;"' -or
     $layout -notmatch 'WidgetSelectionBorderStyle' -or
-    $layout -notmatch 'PointerEntered[\s\S]{0,160}SetSelected\(true\)' -or
-    $layout -notmatch 'SetSelected\(pointerOver\)') {
-    $failures.Add('组件被选中时没有显示选中框，或右下角缩放手柄没有显示指向右下角的箭头。')
+    $layout -notmatch 'PointerEntered[\s\S]{0,160}SyncSelection\(\)' -or
+    $layout -notmatch 'void SyncSelection\(\) => SetSelected\(pointerOver \|\| gesture\.Pressed \|\| dragging \|\| touchSelected\)' -or
+    $layout -notmatch 'if \(gesture\.EndPress\(\)\) SelectFromTouch\(\)' -or
+    $layout -notmatch 'PointerDeviceType\.Touch[\s\S]{0,80}PointerDeviceType\.Pen' -or
+    $window -notmatch '_isEditing && !insideWidget && _clearWidgetTouchSelection is not null' -or
+    $widgetLayout -notmatch 'class WidgetPressGesture') {
+    $failures.Add('组件被选中时没有显示选中框，或右下角缩放手柄没有显示指向右下角的箭头；触控点按组件也应显示外框和缩放箭头。')
 }
 if ($xaml -notmatch 'x:Name="SettingsContentHost"' -or
     $xaml -notmatch 'x:Name="SettingsPreviewHost" Grid\.Column="1"' -or

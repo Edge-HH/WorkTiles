@@ -1896,6 +1896,12 @@ public sealed partial class MainWindow : Window
 
     private void RootShell_GlobalPointerPressed(object sender, PointerRoutedEventArgs e)
     {
+        // 触控点选的组件外框：点到组件以外就收起；点回组件则保留，方便接着拖或抓缩放箭头。
+        // 只在编辑态处理，且交互层的按下处理先于这里执行并置位标记，所以这里只需读标记。
+        bool insideWidget = _widgetTouchPressInside;
+        _widgetTouchPressInside = false;
+        if (_isEditing && !insideWidget && _clearWidgetTouchSelection is not null)
+            _clearWidgetTouchSelection();
         if (_isEditing || !_isFullScreen) return;
         // 子控件可能接管指针且不再把释放事件路由到根容器；新的按下必须能覆盖陈旧状态。
         _globalGesturePointerId = e.Pointer.PointerId;

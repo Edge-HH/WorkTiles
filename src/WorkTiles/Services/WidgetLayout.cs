@@ -1,5 +1,78 @@
 namespace WorkTiles.Services;
 
+/// <summary>
+/// 组件交互层上的一次按下到松开。触控没有悬停，点按必须自己留下选中框，
+/// 而轻触时手指的细微滑动不能被当成拖动：位移累计到阈值才真正开始拖动，
+/// 之后一次补上累计位移，拖动仍然跟手。
+/// </summary>
+public sealed class WidgetPressGesture
+{
+    /// <summary>累计位移小于这个值按点按处理。</summary>
+    public const double TapMovementThreshold = 8;
+
+    /// <summary>从触控笔或手指按下；鼠标悬停已有反馈，不参与点按选中。</summary>
+    public bool BeginFromPointer(bool fromTouch)
+    {
+        Pressed = true;
+        FromTouch = fromTouch;
+        DragStarted = false;
+        _pendingX = 0;
+        _pendingY = 0;
+        return true;
+    }
+
+    public bool Pressed { get; private set; }
+    /// <summary>这次按下来自触控或笔。点按后据此保持选中框。</summary>
+    public bool FromTouch { get; private set; }
+    /// <summary>位移已跨过阈值，这次操作是拖动而不是点按。</summary>
+    public bool DragStarted { get; private set; }
+
+    private double _pendingX;
+    private double _pendingY;
+
+    /// <summary>
+    /// 记一步位移。返回 true 时 <paramref name="appliedX"/>/<paramref name="appliedY"/> 是这一步应当应用的位移；
+    /// 未跨过阈值返回 false，调用方不要移动组件。
+    /// </summary>
+    public bool TrackDrag(double dx, double dy, out double appliedX, out double appliedY)
+    {
+        if (DragStarted)
+        {
+            appliedX = dx;
+            appliedY = dy;
+            return true;
+        }
+        _pendingX += dx;
+        _pendingY += dy;
+        if (Math.Sqrt(_pendingX * _pendingX + _pendingY * _pendingY) < TapMovementThreshold)
+        {
+            appliedX = 0;
+            appliedY = 0;
+            return false;
+        }
+        DragStarted = true;
+        appliedX = _pendingX;
+        appliedY = _pendingY;
+        _pendingX = 0;
+        _pendingY = 0;
+        return true;
+    }
+
+    /// <summary>
+    /// 松开或取消。返回 true 表示这次是一次点按，且来自触控/笔，调用方应保持选中框可见。
+    /// 没拖动过的点按不该被记成手动摆放，调用方也不应写盘。
+    /// </summary>
+    public bool EndPress()
+    {
+        if (!Pressed) return false;
+        Pressed = false;
+        return !DragStarted && FromTouch;
+    }
+
+    /// <summary>松开后是否真正调整过组件：只有拖动过才算，点按不写盘。</summary>
+    public bool WasDragged => DragStarted;
+}
+
 /// <summary>组件布局的共同规则，后续组件只需注册稳定标识和视图。</summary>
 public static class WidgetLayout
 {

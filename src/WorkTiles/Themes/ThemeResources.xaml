@@ -270,12 +270,14 @@
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="Thumb">
-                    <Grid>
-                        <Border Background="{ThemeResource BoardSurfaceElevatedBrush}" BorderBrush="#A0A0A0" BorderThickness="1" CornerRadius="3" />
+                    <!-- 命中区比视觉小框大一圈，手指也能稳稳按住；小框固定贴右下角，与选中框的角对齐。 -->
+                    <Grid Background="Transparent">
+                        <Border Width="18" Height="18" HorizontalAlignment="Right" VerticalAlignment="Bottom"
+                                Background="{ThemeResource BoardSurfaceElevatedBrush}" BorderBrush="#A0A0A0" BorderThickness="1" CornerRadius="3" />
                         <!-- 指向右下角的箭头，说明这个小方块用于缩放组件（ic_fluent_arrow_down_right_20_regular）。 -->
                         <FontIcon Glyph="&#xE0D1;" FontFamily="{StaticResource BoardIconFontFamily}" FontSize="11"
-                                  Foreground="{ThemeResource BoardTextSecondaryBrush}"
-                                  HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                  Foreground="{ThemeResource BoardTextSecondaryBrush}" Width="18" Height="18"
+                                  HorizontalAlignment="Right" VerticalAlignment="Bottom" />
                     </Grid>
                 </ControlTemplate>
             </Setter.Value>

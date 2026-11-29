@@ -1836,8 +1836,8 @@ public sealed partial class MainWindow
             .Where(item => item.Tag is not null)
             .ToList();
         check(settingsPages.Count == _settingsPages.Count, "each settings content page has a navigation item");
-        // 外观、组件与自动填充三个分组。窗口分页已并入常规。
-        check(SettingsRoot.MenuItems.OfType<NavigationViewItem>().Count(item => item.MenuItems.Count > 0) == 3,
+        // 桌面磁贴、外观、组件与自动填充四个分组。
+        check(SettingsRoot.MenuItems.OfType<NavigationViewItem>().Count(item => item.MenuItems.Count > 0) == 4,
             "settings subpages live in expandable navigation groups");
         check(ReferenceEquals(SettingsRoot.SelectedItem, AboutNavigationGroup) &&
             settingsPages.Count(item => item.IsSelected) == 1,

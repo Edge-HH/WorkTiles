@@ -100,7 +100,7 @@ public sealed partial class MainWindow
         _gridSizeSlider.SmallChange = 1;
         _gridSizeSlider.LargeChange = 8;
         layout.Children.Add(_gridSizeSlider);
-        layout.Children.Add(Note("分屏模式可在顶部菜单栏切换左右或上下分屏、对调时钟与作业区域，也可以拖动分隔条调整比例，拖至两端切换为单区；仅作业与仅时钟会把分隔条留在屏幕边缘，往回拖动即可恢复分屏；进入编辑模式后可拖动时钟或组件的任意位置，悬停时使用右下角灰色小框缩放；仅时钟模式没有作业板，编辑工具栏只保留画笔，画笔可以写在屏幕任意位置。"));
+        layout.Children.Add(Note("分屏模式可在顶部菜单栏切换左右或上下分屏、对调时钟与作业区域，也可以拖动分隔条调整比例，拖至两端切换为单区；仅作业与仅时钟会把分隔条留在屏幕边缘，往回拖动即可恢复分屏；进入编辑模式后可拖动时钟或组件的任意位置，鼠标悬停或用触控点按组件会显示外框和右下角灰色小框，拖动小框即可缩放；仅时钟模式没有作业板，编辑工具栏只保留画笔，画笔可以写在屏幕任意位置。"));
         LayoutSettingsPanel.Children.Clear();
         layout.Children.Add(Heading("自动布局"));
         // 与编辑工具栏的吸附按钮是同一个设置，两边状态实时同步。

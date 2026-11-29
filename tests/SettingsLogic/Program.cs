@@ -1040,6 +1040,43 @@ Check(DesktopTileLayout.InsertionGuide(columnSlots, -1, 450, 40, column, 12) is 
 Check(DesktopTileLayout.InsertionGuide(columnSlots, 1, double.NaN, 40, column, 12) is null, "光标坐标无效时不给插入线");
 Console.WriteLine("PASS: desktop tiles pack toward the top-right, honor the requested gap, and keep an independent order.");
 
+// ---- 组件点按 / 拖动状态机 ----
+// 触控没有悬停：点按要留下选中框，轻触时的细微滑动不能被当成拖动。
+var tapGesture = new WidgetPressGesture();
+tapGesture.BeginFromPointer(fromTouch: true);
+Check(!tapGesture.TrackDrag(2, 3, out _, out _), "轻触时的细微位移不算拖动，组件不跟着挪");
+Check(tapGesture.EndPress(), "触控点按后应保持选中框");
+Check(!tapGesture.WasDragged, "点按不该被记成手动摆放，也不该写盘");
+
+// 鼠标点按不改变选中状态：悬停本身已经给了反馈。
+var mouseTap = new WidgetPressGesture();
+mouseTap.BeginFromPointer(fromTouch: false);
+Check(!mouseTap.TrackDrag(1, 1, out _, out _) && !mouseTap.EndPress(),
+    "鼠标点按不额外保留选中框，悬停已经足够");
+
+// 跨过阈值才开始拖动，并把之前累计的位移一次补上，位置不丢。
+var dragGesture = new WidgetPressGesture();
+dragGesture.BeginFromPointer(fromTouch: true);
+Check(!dragGesture.TrackDrag(3, 4, out _, out _), "阈值以内的位移先攒着");
+Check(dragGesture.TrackDrag(4, 4, out double firstX, out double firstY) && Math.Abs(firstX - 7) < .01 && Math.Abs(firstY - 8) < .01,
+    "跨过阈值时一次补上累计位移，拖动仍然跟手");
+Check(dragGesture.TrackDrag(5, -2, out double nextX, out double nextY) && Math.Abs(nextX - 5) < .01 && Math.Abs(nextY + 2) < .01,
+    "开始拖动后每一步都直接生效");
+Check(dragGesture.WasDragged && !dragGesture.EndPress(), "真正拖动过就写盘，且不再按点按处理");
+
+// 阈值取对角线长度：单向刚好到阈值也算拖动，单向差一点不算。
+var diagonal = new WidgetPressGesture();
+diagonal.BeginFromPointer(fromTouch: true);
+Check(diagonal.TrackDrag(WidgetPressGesture.TapMovementThreshold, 0, out _, out _), "单向刚好达到阈值即视为拖动");
+var underThreshold = new WidgetPressGesture();
+underThreshold.BeginFromPointer(fromTouch: true);
+Check(!underThreshold.TrackDrag(WidgetPressGesture.TapMovementThreshold - .5, 0, out _, out _), "差一点不到阈值仍按点按处理");
+
+// 没按下就松开（Thumb 已接管指针的情况）不应误判成点按。
+var stray = new WidgetPressGesture();
+Check(!stray.EndPress(), "没有按下的松开不产生选中框");
+Console.WriteLine("PASS: widget press gestures separate taps from drags for touch and mouse.");
+
 static bool SameLine(DesktopInsertionGuide? guide, int index, double x1, double y1, double x2, double y2) =>
     guide is { } line && line.Index == index
     && Math.Abs(line.X1 - x1) < 0.01 && Math.Abs(line.Y1 - y1) < 0.01

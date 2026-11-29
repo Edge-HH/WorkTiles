@@ -52,8 +52,6 @@ public sealed partial class MainWindow
 
     private const double DockedClockFallbackAspectRatio = 1.8;
     private const double DockedComponentsFallbackAspectRatio = 6.5;
-    /// <summary>指针位移小于这个值按点按处理：轻触不应挪动组件，跨过阈值后一次补上累计位移。</summary>
-    private const double WidgetTapMovementThreshold = 8;
     private readonly Dictionary<string, Viewbox> _freeWidgets = [];
     private Thumb? _splitter;
     private bool _layingOut;
@@ -66,6 +64,8 @@ public sealed partial class MainWindow
     private bool _boardLayoutPending;
     /// <summary>收起当前触控选中组件的操作：点向别处或交互层重建时调用，同一时间只保留一个选中外框。</summary>
     private Action? _clearWidgetTouchSelection;
+    /// <summary>本次按下是否落在组件交互层上。按下沿冒泡先到交互层、再到根容器，根容器据此决定要不要收起选中框。</summary>
+    private bool _widgetTouchPressInside;
 
     /// <summary>分屏方向只由顶栏按钮决定，窗口尺寸不再参与判断；无法识别的旧值按左右分屏处理。</summary>
     private bool SplitIsVertical => string.Equals(_settings.SplitOrientation, "Vertical", StringComparison.Ordinal);
@@ -352,6 +352,7 @@ public sealed partial class MainWindow
         FreeLayoutHandles.Children.Clear();
         // 交互层重建后旧的选中状态已经失效。
         _clearWidgetTouchSelection = null;
+        _widgetTouchPressInside = false;
         ClearClockAxisGuides();
         bool split = _settings.LayoutMode == "Split";
         // 单区模式同样保留分隔滑条：仅时钟贴右侧、仅作业贴左侧，用户随时能拖回分屏。
@@ -544,12 +545,14 @@ public sealed partial class MainWindow
         string? moveHint = null, string? resizeHint = null, Action? startDrag = null, Action? startResize = null)
     {
         Grid interactionLayer = new() { Width = placement.Width, Height = placement.Height, Background = new SolidColorBrush(Windows.UI.Color.FromArgb(0, 0, 0, 0)) };
-        // 选中框和缩放手柄同步出现：指针进入组件后描一圈表示当前选中的组件，离开组件再一起收起。
+        // 选中框和缩放手柄同步出现：鼠标指针进入组件后描一圈表示当前选中的组件，离开组件再一起收起；
+        // 触控没有悬停，点按组件同样把外框和右下角的缩放箭头显示出来，并保持到点向别处为止。
         Border selectionBorder = new() { Style = (Style)Application.Current.Resources["WidgetSelectionBorderStyle"] };
         Thumb move = new() { Style = (Style)Application.Current.Resources["InvisibleWidgetMoveThumbStyle"] };
         Thumb resize = new()
         {
-            Width = 18, Height = 18, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Bottom,
+            // 命中区放大到 32x32，视觉小框仍固定在右下角，触控时手指容易按中缩放箭头。
+            Width = 32, Height = 32, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Bottom,
             Style = (Style)Application.Current.Resources["WidgetResizeThumbStyle"], Opacity = 0
         };
         // 选中框画在移动层之上、缩放手柄之下，避免被移动层的覆盖范围挡住，同时让手柄始终保持在最上层。
@@ -558,39 +561,75 @@ public sealed partial class MainWindow
         interactionLayer.Children.Add(resize);
         bool dragging = false;
         bool pointerOver = false;
+        bool touchSelected = false;
+        WidgetPressGesture gesture = new();
         void SetSelected(bool selected)
         {
             selectionBorder.Opacity = selected ? 1 : 0;
             resize.Opacity = selected ? 1 : 0;
         }
-        interactionLayer.PointerEntered += (_, _) => { pointerOver = true; SetSelected(true); };
-        interactionLayer.PointerExited += (_, _) => { pointerOver = false; if (!dragging) SetSelected(false); };
+        // 悬停、按下、拖动或触控选中任一成立就显示外框和缩放箭头。
+        void SyncSelection() => SetSelected(pointerOver || gesture.Pressed || dragging || touchSelected);
+        void SelectFromTouch()
+        {
+            // 同一时间只保留一个选中的组件：先收起上一个，再选中自己。
+            _clearWidgetTouchSelection?.Invoke();
+            touchSelected = true;
+            _clearWidgetTouchSelection = () => { touchSelected = false; SyncSelection(); };
+            SyncSelection();
+        }
+        interactionLayer.PointerEntered += (_, _) => { pointerOver = true; SyncSelection(); };
+        interactionLayer.PointerExited += (_, _) => { pointerOver = false; SyncSelection(); };
+        void BeginPress(PointerRoutedEventArgs args)
+        {
+            // 按下沿冒泡先到这里再到根容器：标记本次按下落在组件上，根容器就不会收起选中框。
+            _widgetTouchPressInside = true;
+            gesture.BeginFromPointer(args.Pointer.PointerDeviceType is Microsoft.UI.Input.PointerDeviceType.Touch
+                or Microsoft.UI.Input.PointerDeviceType.Pen);
+            SyncSelection();
+        }
+        void EndPress()
+        {
+            // 没拖动过的触控点按才留下选中框：点按不该被记成手动摆放，也不该写盘。
+            if (gesture.EndPress()) SelectFromTouch();
+            SyncSelection();
+        }
+        // 移动/缩放 Thumb 会接管指针并把按下、释放标成已处理，补挂 handledEventsToo 才能拿全一次点按。
+        interactionLayer.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler((_, args) => BeginPress(args)), true);
+        interactionLayer.AddHandler(UIElement.PointerReleasedEvent, new PointerEventHandler((_, _) => EndPress()), true);
+        interactionLayer.AddHandler(UIElement.PointerCanceledEvent, new PointerEventHandler((_, _) => EndPress()), true);
+        interactionLayer.AddHandler(UIElement.PointerCaptureLostEvent, new PointerEventHandler((_, _) => EndPress()), true);
         void PositionInteraction()
         {
             interactionLayer.Width = placement.Width; interactionLayer.Height = placement.Height;
             Canvas.SetLeft(interactionLayer, placement.X); Canvas.SetTop(interactionLayer, placement.Y);
             ApplyCenteredPlacement(view, placement);
         }
+        // 位移小于阈值按点按处理：轻触不该挪动组件；跨过阈值后一次补上累计位移，拖动仍然精确跟手。
+        void TrackDrag(double dx, double dy, Action<double, double> apply)
+        {
+            if (!gesture.TrackDrag(dx, dy, out double appliedX, out double appliedY)) return;
+            apply(appliedX, appliedY);
+            PositionInteraction();
+        }
         ToolTipService.SetToolTip(move, moveHint ?? $"拖动{label}移动");
         ToolTipService.SetToolTip(resize, resizeHint ?? $"缩放{label}");
-        move.DragDelta += (_, args) =>
-        {
-            movePlacement(args.HorizontalChange, args.VerticalChange);
-            PositionInteraction();
-        };
-        move.DragStarted += (_, _) => { startDrag?.Invoke(); dragging = true; SetSelected(true); };
-        resize.DragDelta += (_, args) =>
-        {
-            resizePlacement(args.HorizontalChange, args.VerticalChange);
-            PositionInteraction();
-        };
-        resize.DragStarted += (_, _) => { startResize?.Invoke(); dragging = true; SetSelected(true); };
+        move.DragDelta += (_, args) => TrackDrag(args.HorizontalChange, args.VerticalChange, movePlacement);
+        move.DragStarted += (_, _) => { startDrag?.Invoke(); dragging = true; SyncSelection(); };
+        resize.DragDelta += (_, args) => TrackDrag(args.HorizontalChange, args.VerticalChange, resizePlacement);
+        resize.DragStarted += (_, _) => { startResize?.Invoke(); dragging = true; SyncSelection(); };
         void CompleteDrag()
         {
             dragging = false;
-            // 松手后指针通常仍停在组件上，此时保持选中框可见，等指针离开再收起。
-            SetSelected(pointerOver);
-            complete();
+            // 真正拖动过才算调整：点按不该被记成手动摆放，也不该写盘。
+            if (gesture.WasDragged)
+            {
+                complete();
+                // 触控拖动后同样保持选中，松手还能直接抓右下角的缩放箭头继续调。
+                if (gesture.FromTouch) SelectFromTouch();
+            }
+            // 松手后鼠标指针通常仍停在组件上，此时保持选中框可见，等指针离开再收起。
+            SyncSelection();
         }
         move.DragCompleted += (_, _) => CompleteDrag(); resize.DragCompleted += (_, _) => CompleteDrag();
         Canvas.SetZIndex(interactionLayer, 50);
